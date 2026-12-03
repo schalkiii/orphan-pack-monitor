@@ -341,8 +341,12 @@ session 读取测试（etw-capture 10→11）。上一轮新增覆盖：
 - 14:33 复跑 `audit --since 30d --json-v2`：4.80s，schema 2，369 results，
   warnings 6，候选 0；`usage_events` 5571 行，其中 289 行带 pid/image、
   197 行带 session_id、89 行带 user_sid（比第二轮增长，采集端在新会话里继续写）；
-- CI YAML 用 PyYAML 解析通过，作业步骤包含 `Locate fxc` 与 `Build (gui, release)`；
-  **尚未在 GitHub Actions 实跑**，首次 push 后要看 Actions 页。
+- CI YAML 用 PyYAML 解析通过；首次 push 的 GitHub Actions 实跑暴露了顺序问题：
+  `Test (gui)` 先于 `Build (etw-capture, release)`，而 `gui/build.rs` 要嵌入采集端
+  release，导致 GUI 单测在 build.rs 处失败。已把 etw release clippy/build 和 fxc
+  定位移到 GUI 全部步骤之前，第二次运行 `test` 作业成功（包含 `Locate fxc` 与
+  `Build (gui, release)`）；unix advisory 作业仍按预期失败（`continue-on-error`，
+  libsqlite3-sys 的 C 交叉工具链问题）。
 
 ### 风险与边界
 
@@ -353,8 +357,8 @@ session 读取测试（etw-capture 10→11）。上一轮新增覆盖：
 - 单元测试只证明 XML 解析和字段写入，未强行构造一条真实 4688 事件验证端到端；真实
   内核 ETW 事件已在新采集会话中确认带 `session_id/user_sid`。后续可用“停内核通道、
   只留 4688”或一次性测试开关做端到端验证，但不值得为验证改生产代码。
-- CI 的 fxc 定位只在本地 PowerShell 验证过路径逻辑，GitHub runner 的 SDK 布局可能
-  略有差异；首次跑失败时按日志补 `Program Files (x86)\Windows Kits\10\bin` 外的
-  候选根。
+- CI 的 fxc 定位已随第二次 GitHub Actions 实跑通过；如果 runner 镜像未来换 SDK
+  布局，`Program Files (x86)\Windows Kits\10\bin` 外还需要补候选根。unix advisory
+  仍失败，不阻塞合并，连续绿后再去掉 `continue-on-error`。
 
 

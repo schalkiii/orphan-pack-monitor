@@ -29,7 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **GUI release 进 PR CI**：test 作业在 etw-capture release 后定位 Windows SDK 的
   x64 `fxc.exe` 并真编 GUI release；tag 发布作业同样补该步骤，避免 release-only
   问题漏到打 tag。README 写清 fxc 前置；`.gitignore` 加 `dist/`；根 `Cargo.toml`
-  删除未使用 `authors`，构建警告清零。
+  删除未使用 `authors`，构建警告清零。首跑发现 GUI 单测需要先有采集端 release
+  （`build.rs` 要嵌入），已把 etw release 构建和 fxc 定位移到 GUI 步骤之前；
+  Actions run 47051905723 的 Windows `test` 作业通过，unix advisory 仍失败但不阻塞。
 - 规划与实现记录：`doc/PLAN-2026-12-03-usage-graph.md`、
   `doc/IMPLEMENTATION-2026-12-03-usage-graph.md`。
 

@@ -47,7 +47,10 @@ Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui
   etw-capture release 之后定位 Windows SDK 的 x64 `fxc.exe` 并真编 GUI release，
   tag 发布作业同样补该步骤；README 写明 fxc 前置；`.gitignore` 加 `dist/`；根
   `Cargo.toml` 无用 `authors` 删除。详见 `doc/IMPLEMENTATION-2026-12-03-usage-graph.md`
-  第十节，审计状态见 `doc/AUDIT-REPORT-2026-12-03.md`。
+  第十节，审计状态见 `doc/AUDIT-REPORT-2026-12-03.md`。CI 首次实跑暴露
+  GUI 单测早于采集端 release 构建，已调整顺序；2026-12-03 Actions run
+  47051905723 的 Windows `test` 作业通过（含 fxc 定位与 GUI release），
+  unix advisory 仍失败但 `continue-on-error` 不阻塞。
 - **2026-12-03 使用图改造**（实现记录 `doc/IMPLEMENTATION-2026-12-03-usage-graph.md`，
   规划 `doc/PLAN-2026-12-03-usage-graph.md`）：覆盖账本 + `usage_unverifiable`；
   import 按 `origin`/解释器环境精确归属（ModuleIndex）；pip 全量发行包可见；

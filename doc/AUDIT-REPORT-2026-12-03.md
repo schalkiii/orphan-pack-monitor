@@ -69,8 +69,10 @@
   暴露的问题，PR 全绿也可能打不出包；本机已经实际遇到过 fxc 缺失。
 - 修复：test 作业在 etw-capture release 后增加 `Locate fxc (Windows SDK)`，
   再真编 `gui --release`；tag 的 `release-artifacts` 作业同样补 fxc 步骤；
-  README 写清 Windows SDK / NuGet 提取方式。CI YAML 已解析校验，**尚未在
-  GitHub Actions 实跑**。
+  README 写清 Windows SDK / NuGet 提取方式。首次 Actions 实跑暴露 GUI 单测
+  先于采集端构建而失败，已把 etw release 构建和 fxc 定位移到 GUI 步骤之前，
+  第二次运行 `test` 作业成功（Actions run 47051905723）；unix advisory 仍按预期
+  失败（`continue-on-error`）。
 
 ### 问题 3（中）session/user 只落库，没有被判定、报告或 GUI 消费
 
@@ -239,7 +241,7 @@
 | 优先级 | 建议 | 状态 | 并行性 | affected_files（写作用域） |
 |---|---|---|---|---|
 | P0 | 1. 4688 session/user | 已修复 | 已完成 | `etw-capture/src/main.rs`、`crates/core/src/etw.rs` |
-| P0 | 2. GUI release CI | 已修复，待 Actions 首跑 | 已完成 | `.github/workflows/ci.yml`、`README.md` |
+| P0 | 2. GUI release CI | 已修复，Actions 实跑通过 | 已完成 | `.github/workflows/ci.yml`、`README.md` |
 | P1 | 3. 身份进入报告/GUI | 待做 | 需串行（与 5 都改 core/lib，先做 3） | `crates/core/src/lib.rs`、`crates/cli/src/main.rs`、`gui/src/view.rs`、`gui/src/main.rs` |
 | P1 | 4. 拆大文件 | 待做 | 需串行（与 1、3 有文件重叠，放最后） | `gui/src/main.rs`、`etw-capture/src/main.rs`、`crates/core/src/inventory.rs` 及新文件 |
 | P1 | 5. JSON v2 快照 | 待做 | 需串行（与 3 同改 core/lib） | `crates/core/src/lib.rs`、`crates/cli/src/main.rs`、`Cargo.toml` |
@@ -273,5 +275,5 @@
 ETW v2 身份、4688 身份和落库迁移都在代码里闭环，176 个测试和三 workspace 门禁
 是可信的。两个 P0 已完成：4688 的身份字段不再缺，GUI release 也进了 PR CI。
 下一步最值得做的是让 session/user 进入 JSON v2、`why` 和 GUI 证据面板，补
-JSON v2 快照测试；否则“谁用的”仍然只存在于数据库和采集端日志里。CI 的 fxc
-步骤还要在首次 push 后用 GitHub Actions 实跑确认。
+JSON v2 快照测试；否则“谁用的”仍然只存在于数据库和采集端日志里。CI 的 Windows
+作业已实跑通过，unix advisory 仍失败但按设计不阻塞合并。
