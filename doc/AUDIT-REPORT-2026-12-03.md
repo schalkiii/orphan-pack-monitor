@@ -91,7 +91,7 @@
   行、GUI 证据面板的“使用身份”卡都消费同一字段。真实数据 `astral-sh.uv`
   显示会话 1，`ruff` 显示会话 1 + 用户 SID。
 
-### 问题 4（中）三个大文件承担过多职责，测试和并行开发都受限
+### 问题 4（中，部分修复）三个大文件承担过多职责，测试和并行开发都受限
 
 - 位置：`gui/src/main.rs`（约 3,450 行）、`crates/core/src/inventory.rs`
   （约 1,600 行）、`etw-capture/src/main.rs`（约 1,480 行）。
@@ -101,6 +101,15 @@
 - 严重程度：中。
 - 影响范围：单文件改动容易冲突；纯逻辑难以脱离 UI/ETW 环境做单测；新接手的
   Agent 需要通读很长文件才能定位。
+- 已拆分（无行为变化的提取）：
+  - `crates/core/src/inventory.rs` → 父模块保留命令执行、采集器表和排序，
+    子模块为 `inventory/{cargo,npm,pip,winget}.rs`；测试随实现进子模块。
+  - `etw-capture/src/main.rs` → `diagnostics.rs`（诊断/轮转）、`poll4688.rs`
+    （4688 启用、轮询、XML 解析）、`deep.rs`（深度模式与包名归因）；
+    `main.rs` 保留 ETW 回调、采集循环、install/uninstall/status/probe。
+  - `gui/src/main.rs`（3,585 行）→ `app_state.rs`（应用状态与行为，555 行）、
+    `render.rs`（根视图，174 行）；`main.rs` 降到 2,862 行，仍保留面板、帮助
+    文本和事件循环。GUI 的进一步拆分（面板/审计调度）尚未做。
 
 ### 问题 5（中，已修复）JSON v2 没有快照测试，schema 漂移不会被发现
 
@@ -193,15 +202,18 @@
 - 验证方式：固定事件断言只收窗口内、非噪声的身份；真实数据 `why astral-sh.uv`
   显示 `sessions=[1]`，`why ruff` 显示会话 1 + 用户 SID；GUI 实机截图确认。
 
-### 建议 4：拆大文件，先做无行为变化的提取
+### 建议 4：拆大文件，先做无行为变化的提取（部分实施）
 
+- 状态：`inventory`、`etw-capture` 已拆并推送；`gui` 已拆出 `app_state.rs` 和
+  `render.rs`，面板与帮助文本仍在 `main.rs`，属后续可继续项。
 - 具体做法：按现有模块边界拆，不重写逻辑：
   - `gui/src/main.rs` → `gui/src/app_state.rs`、`gui/src/audit_flow.rs`、
-    `gui/src/panels/`、`gui/src/render/`；
-  - `etw-capture/src/main.rs` → `install.rs`、`process_etw.rs`、
-    `poll_4688.rs`、`diagnostics.rs`；
-  - `crates/core/src/inventory.rs` → `inventory/pip.rs`、`npm.rs`、`cargo.rs`、
-    `winget.rs`。
+    `gui/src/panels/`、`gui/src/render/`（本轮先抽 `app_state.rs` 与
+    `render.rs`，`audit_flow` 和面板目录留待后续）；
+  - `etw-capture/src/main.rs` → `diagnostics.rs`、`poll4688.rs`、`deep.rs`
+    （原建议里的 install/process_etw 仍留在 `main.rs`，因为二者与 ETW 会话
+    生命周期强耦合，单独抽出会跨模块传大量回调状态）；
+  - `crates/core/src/inventory.rs` → `inventory/{pip,npm,cargo,winget}.rs`。
 - 修改涉及的文件：上述新文件与对应 `mod` 声明；`gui/src/main.rs`、
   `etw-capture/src/main.rs`、`crates/core/src/inventory.rs`。
 - 验证方式：拆分前后 `cargo test` 数量与结果一致；`cargo clippy -D warnings`
@@ -255,7 +267,7 @@
 | P0 | 1. 4688 session/user | 已修复 | 已完成 | `etw-capture/src/main.rs`、`crates/core/src/etw.rs` |
 | P0 | 2. GUI release CI | 已修复，Actions 实跑通过 | 已完成 | `.github/workflows/ci.yml`、`README.md` |
 | P1 | 3. 身份进入报告/GUI | 已修复 | 已完成 | `crates/core/src/model.rs`、`verdict.rs`、`crates/cli/src/main.rs`、`gui/src/view.rs`、`gui/src/main.rs` |
-| P1 | 4. 拆大文件 | 待做 | 需串行（与 1、3 有文件重叠，放最后） | `gui/src/main.rs`、`etw-capture/src/main.rs`、`crates/core/src/inventory.rs` 及新文件 |
+| P1 | 4. 拆大文件 | 部分完成：inventory/etw-capture 已拆；GUI 已拆 app_state/render | GUI 面板与审计调度可继续拆 | `gui/src/main.rs`、`gui/src/app_state.rs`、`gui/src/render.rs`、`etw-capture/src/main.rs`、`crates/core/src/inventory.rs` 及新文件 |
 | P1 | 5. JSON v2 快照 | 已修复 | 已完成（identity/removal/coverage 快照） | `crates/core/src/lib.rs`、`crates/core/src/verdict.rs`、`gui/src/view.rs` |
 | P2 | 6. 构建/设计文档 | 构建部分已修复；coverage/role 说明待补 | 可并行 | `README.md`、`etw-capture/DESIGN.md`、`AGENTS.md`、`crates/core/src/coverage.rs`、`role.rs` |
 | P2 | 7. 忽略 dist | 已修复 | 已完成 | `.gitignore` |
@@ -280,13 +292,17 @@
 - PR CI 与 tag 发布作业都定位 Windows SDK 的 x64 `fxc.exe` 并真编 GUI release；
   README 补 fxc 前置；`.gitignore` 加 `dist/`；根 `Cargo.toml` 删无用 `authors`。
 - 测试总数 176→179；三 workspace fmt/clippy 清零，release 三产物构建通过。
+- 继续拆大文件：`inventory` 拆成 `cargo/npm/pip/winget` 四个子模块，
+  `etw-capture` 拆出 `diagnostics/poll4688/deep`，`gui` 拆出 `app_state/render`；
+  只移动代码和测试，不改判定逻辑。
 
 ## 七、审计结论
 
 项目已经具备可核对的使用证据链：覆盖账本、import 归属、依赖图、角色过滤、
 ETW v2 身份、4688 身份和落库迁移都在代码里闭环，179 个测试和三 workspace 门禁
 是可信的。两个 P0 已完成：4688 的身份字段不再缺，GUI release 也进了 PR CI。
-下一步最值得做的是拆三个大文件，并给 `coverage.rs` / `role.rs` 补独立设计说明。
+下一步最值得做的是继续拆 `gui/src/main.rs` 的面板/帮助文本，并给 `coverage.rs` /
+`role.rs` 补独立设计说明。
 身份字段已进入 JSON v2、`why` 和 GUI 证据面板，JSON v2 也有完整形状断言；
 “谁用的”不再只存在于数据库和采集端日志里。CI 的 Windows 作业已实跑通过，
 unix advisory 仍失败但按设计不阻塞合并。
