@@ -338,6 +338,10 @@ session 读取测试（etw-capture 10→11）。上一轮新增覆盖：
 - release 构建通过：CLI 4,598,784 字节、采集端 4,349,440 字节、GUI 32,162,304 字节；
   新 GUI 于 14:29 启动，内嵌采集端新会话开始，`capture.log` 可见
   `capture session started (pid 75552)` 和首条事件；
+- 真实 4688 端到端：新采集会话在 06:29:15–16 写入 8 条 python 解释器事件，
+  带 `pid/ppid/完整 image/user_sid`，`session_id` 为空（进程已退出，按设计留空），
+  `parent` 是 GUI 的完整路径，证明 4688 的 `SubjectUserSid` + `ProcessId` 解析、
+  会话查询和 `append_at_v2` 写入都在真实链路上生效；
 - 14:33 复跑 `audit --since 30d --json-v2`：4.80s，schema 2，369 results，
   warnings 6，候选 0；`usage_events` 5571 行，其中 289 行带 pid/image、
   197 行带 session_id、89 行带 user_sid（比第二轮增长，采集端在新会话里继续写）；
@@ -354,10 +358,10 @@ session 读取测试（etw-capture 10→11）。上一轮新增覆盖：
   优先用 `SubjectUserSid`（发起创建的用户），服务/计划任务创建时可能显示为服务账户，
   不是最终使用者的交互账户。
 - `parent_image` 在 4688 路径没有来源，保持空；消费端角色分类会退回 `parent` 短名。
-- 单元测试只证明 XML 解析和字段写入，未强行构造一条真实 4688 事件验证端到端；真实
-  内核 ETW 事件已在新采集会话中确认带 `session_id/user_sid`。后续可用“停内核通道、
-  只留 4688”或一次性测试开关做端到端验证，但不值得为验证改生产代码。
-- CI 的 fxc 定位已随第二次 GitHub Actions 实跑通过；如果 runner 镜像未来换 SDK
+- 真实 4688 事件已经出现，但 `session_id` 因进程退出为空是这条链路的常态；
+  需要会话归属时应依赖同 PID 的内核事件或让进程活到查询时刻。没有为了验证
+  去改生产采集流程。
+- CI 的 fxc 定位已随 GitHub Actions 实跑通过；如果 runner 镜像未来换 SDK
   布局，`Program Files (x86)\Windows Kits\10\bin` 外还需要补候选根。unix advisory
   仍失败，不阻塞合并，连续绿后再去掉 `continue-on-error`。
 

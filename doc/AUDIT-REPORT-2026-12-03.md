@@ -54,7 +54,8 @@
   `NewProcessId`/创建者 `ProcessId`；`parse_4688_xml` 读 `SubjectUserSid`；
   新增 `process_session_id(pid)` 按 PID 查会话；4688 写入改 `append_at_v2`，
   写 `pid/ppid/image/session_id/user_sid`，`parent_image` 留空。进程已退出时
-  session 留空，不编造。详见 `doc/IMPLEMENTATION-2026-12-03-usage-graph.md` 第十节。
+  session 留空，不编造。新采集会话已真实写入 8 条 python 4688 事件，带
+  pid/ppid/image/user_sid；详见 `doc/IMPLEMENTATION-2026-12-03-usage-graph.md` 第十节。
 
 ### 问题 2（高，已修复）PR CI 不构建 GUI release，release-only 问题会漏到打 tag
 
