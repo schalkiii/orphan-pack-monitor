@@ -10,6 +10,7 @@
 use crate::model::{
     basename, AuditConfig, Evidence, Package, SignalSource, UsageEvent, Verdict, VerdictResult,
 };
+use crate::role::ProcessRole;
 use chrono::{DateTime, Utc};
 
 /// 自适应活动阈值：每 1000 条历史命令计 1 次，钳制到 [3, 50]。
@@ -62,15 +63,25 @@ pub fn evaluate(
                 if !in_window(ev.timestamp) {
                     continue;
                 }
+                // 扫描器/安装器的访问不是「使用」：直接跳过，既不计数也不进证据
+                let role = ev
+                    .parent_image
+                    .as_deref()
+                    .or(ev.parent.as_deref())
+                    .map(|p| ProcessRole::of(p, ev.command_line.as_deref()))
+                    .unwrap_or(ProcessRole::Unknown);
+                if role.is_noise() {
+                    continue;
+                }
                 etw_hits += count;
                 // 执行证据取所有执行类事件的最新时间
                 if last_exec.is_none_or(|t| ev.timestamp > t) {
                     last_exec = Some(ev.timestamp);
                 }
-                // 父进程不是交互 shell -> 间接调用线索
+                // 父进程不是交互 shell -> 间接调用线索（标明角色，便于反驳）
                 if let Some(parent) = &ev.parent {
-                    if !is_interactive_shell(parent) && indirect_parent.is_none() {
-                        indirect_parent = Some(parent.clone());
+                    if role != ProcessRole::Human && indirect_parent.is_none() {
+                        indirect_parent = Some(format!("{parent} ({})", role.label_cn()));
                     }
                 }
             }
@@ -191,6 +202,9 @@ pub fn evaluate(
         last_exec_days_ago,
         in_shell_config,
         newly_installed,
+        // 证据可观测性由编排层（lib.rs）按「钩子是否覆盖窗口」统一打标——
+        // 单包判定只管信号，不知道全局观测者是否存在
+        usage_unverifiable: false,
         evidence,
     }
 }
@@ -204,10 +218,21 @@ pub fn evaluate_all(
     history_total: u32,
     now: DateTime<Utc>,
 ) -> Vec<VerdictResult> {
+    // 先把事件按命令名（basename、小写）分桶一次。旧实现对每个包都扫一遍
+    // 全量事件（369 包 × 29 万事件 = 1 亿次字符串比较，实测 verdict 阶段 95 秒）。
+    // 现在的匹配语义与 Package::owns_binary 完全一致：命令名取 basename 后小写。
+    let mut by_command: std::collections::HashMap<String, Vec<&UsageEvent>> =
+        std::collections::HashMap::new();
+    for e in events {
+        by_command
+            .entry(basename(&e.binary).to_ascii_lowercase())
+            .or_default()
+            .push(e);
+    }
     packages
         .iter()
-        // 依赖包永不进入清理候选（brew leaves 之类已在采集层排除，这里是第二道防线）
-        .filter(|p| !p.is_dependency)
+        // 依赖包不再在这里丢弃：阶段 1 起它们要可见（否则「为什么还在」永远
+        // 回答不了）。处置层（actions/GUI）负责把依赖挡在可删候选外。
         // 忽略列表：包名或任一 bin 名匹配即跳过
         .filter(|p| {
             !config.ignore.iter().any(|ig| {
@@ -217,10 +242,14 @@ pub fn evaluate_all(
         })
         .filter(|p| config.managers.is_empty() || config.managers.contains(&p.manager))
         .map(|p| {
-            let matched_events: Vec<UsageEvent> = events
+            let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for key in p.binaries.iter().chain(std::iter::once(&p.name)) {
+                keys.insert(basename(key).to_ascii_lowercase());
+            }
+            let matched_events: Vec<UsageEvent> = keys
                 .iter()
-                .filter(|e| p.owns_binary(&e.binary))
-                .cloned()
+                .flat_map(|k| by_command.get(k).into_iter().flatten())
+                .map(|e| (*e).clone())
                 .collect();
 
             // shell 配置引用：任一 bin 名或包名在索引里。
@@ -247,21 +276,7 @@ pub fn evaluate_all(
 /// pub(crate)：signals::discount_probe_bursts 用同一名单区分「用户快速连打」
 /// 与「自动化包装器批量探测」。
 pub(crate) fn is_interactive_shell(parent: &str) -> bool {
-    let p = basename(parent).to_ascii_lowercase();
-    matches!(
-        p.as_str(),
-        "powershell.exe"
-            | "pwsh.exe"
-            | "cmd.exe"
-            | "bash.exe"
-            | "zsh"
-            | "bash"
-            | "fish"
-            | "sh"
-            | "windowsterminal.exe"
-            | "conhost.exe"
-            | "explorer.exe"
-    )
+    ProcessRole::of(parent, None) == ProcessRole::Human
 }
 
 #[cfg(test)]
@@ -498,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn dependency_and_ignore_are_filtered() {
+    fn dependency_is_visible_but_ignore_still_filters() {
         let mut dep = pkg("libfoo", "libfoo");
         dep.is_dependency = true;
         let mut ignored = pkg("keepme", "keepme");
@@ -510,8 +525,13 @@ mod tests {
         };
         let map = std::collections::HashMap::new();
         let results = evaluate_all(&[dep, ignored, normal], &[], &map, &cfg, 1000, fixed_now());
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].package.name, "normal");
+        // 依赖包可见（不再是「从审计里消失」），但 actions 不会给它卸载命令；
+        // ignore 仍然直接过滤。
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .any(|r| r.package.name == "libfoo" && r.package.is_dependency));
+        assert!(results.iter().any(|r| r.package.name == "normal"));
     }
 
     #[test]

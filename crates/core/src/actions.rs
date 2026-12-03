@@ -7,8 +7,13 @@ use crate::model::{Manager, OrphanShim, Verdict, VerdictResult};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-/// 为单个包生成卸载命令。返回 None 表示该管理器不支持自动卸载。
+/// 为单个包生成卸载命令。返回 None 表示该管理器不支持自动卸载，
+/// 或该包是别的包的依赖 / 纯库（依赖不能单独删；纯库的删除要等阶段 3
+/// 的依赖图与影响分析，先只让它可见）。
 pub fn uninstall_command(r: &VerdictResult) -> Option<String> {
+    if r.package.is_dependency || r.package.binaries.is_empty() {
+        return None;
+    }
     let name = &r.package.name;
     match r.package.manager {
         Manager::Cargo => Some(format!("cargo uninstall {name}")),
@@ -206,15 +211,25 @@ pub fn generate_script(
     }
     let _ = writeln!(out);
 
-    // 清理候选 = unused 且**不在新装观察期**：装了还没来得及用的包，
-    // 静默不足一个月不能当作弃用证据；被跳过的观察期包也要留痕
+    // 清理候选 = unused 且**不在新装观察期**且**证据可观测**：装了还没来得及用的包、
+    // 以及库用途看不见的包（pip import 无观测者），都不能当弃用证据；被跳过者留痕
     let candidates: Vec<&VerdictResult> = results
         .iter()
-        .filter(|r| r.verdict == Verdict::Unused && !r.newly_installed)
+        .filter(|r| {
+            r.verdict == Verdict::Unused
+                && !r.newly_installed
+                && !r.usage_unverifiable
+                && !r.package.is_dependency
+                && !r.package.binaries.is_empty()
+        })
         .collect();
     let skipped: Vec<&VerdictResult> = results
         .iter()
         .filter(|r| r.verdict == Verdict::Unused && r.newly_installed)
+        .collect();
+    let unverifiable: Vec<&VerdictResult> = results
+        .iter()
+        .filter(|r| r.verdict == Verdict::Unused && r.usage_unverifiable && !r.newly_installed)
         .collect();
     let skipped_note = |out: &mut String| {
         if !skipped.is_empty() {
@@ -223,6 +238,18 @@ pub fn generate_script(
                 "# {} newly installed package(s) skipped (observation window): {}",
                 skipped.len(),
                 skipped
+                    .iter()
+                    .map(|r| r.package.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if !unverifiable.is_empty() {
+            let _ = writeln!(
+                out,
+                "# {} package(s) skipped (usage unobservable in this window): {}",
+                unverifiable.len(),
+                unverifiable
                     .iter()
                     .map(|r| r.package.name.as_str())
                     .collect::<Vec<_>>()
@@ -311,8 +338,27 @@ pub fn generate_report(
     }
     let _ = writeln!(out);
 
+    // 证据不可观测的 unused（执行/import 通道覆盖不足）：单列一节，并明确
+    // 「不是清理候选」——报告头部的 unused 计数仍包含它们（判定档位如此），
+    // 但处置语义不同。
+    let unverified: Vec<&VerdictResult> = results
+        .iter()
+        .filter(|r| r.verdict == Verdict::Unused && r.usage_unverifiable)
+        .collect();
+    if !unverified.is_empty() {
+        let _ = writeln!(
+            out,
+            "  ↳ {} of the unused are marked “无法判断” (audit window not fully observed) — excluded from cleanup",
+            unverified.len()
+        );
+        let _ = writeln!(out);
+    }
+
     for v in [Verdict::Unused, Verdict::Rare, Verdict::Integration] {
-        let group: Vec<&VerdictResult> = results.iter().filter(|r| r.verdict == v).collect();
+        let group: Vec<&VerdictResult> = results
+            .iter()
+            .filter(|r| r.verdict == v && !r.usage_unverifiable)
+            .collect();
         if group.is_empty() {
             continue;
         }
@@ -333,14 +379,43 @@ pub fn generate_report(
             } else {
                 ""
             };
+            let dep = if r.package.required_by.is_empty() {
+                String::new()
+            } else {
+                format!(" · required by {} pkg(s)", r.package.required_by.len())
+            };
+            let lib = if r.package.binaries.is_empty() {
+                " · library (not removable)"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "  {:<24} {:<6} {typed} · {last}{obs}",
+                "  {:<24} {:<6} {typed} · {last}{obs}{dep}{lib}",
                 r.package.name, r.package.manager
             );
             for e in &r.evidence {
                 let _ = writeln!(out, "      [{}] {}", e.source.as_str(), e.detail);
             }
+        }
+        let _ = writeln!(out);
+    }
+
+    if !unverified.is_empty() {
+        let _ = writeln!(
+            out,
+            "UNVERIFIED — packages whose usage is unobservable (NOT removal candidates)"
+        );
+        let _ = writeln!(
+            out,
+            "  (execution or import coverage is insufficient; silent means unseen — not unused)"
+        );
+        for r in unverified {
+            let _ = writeln!(
+                out,
+                "  {:<24} {:<6} no usable observation in this window · excluded from cleanup",
+                r.package.name, r.package.manager
+            );
         }
         let _ = writeln!(out);
     }
@@ -391,6 +466,17 @@ mod tests {
     }
 
     #[test]
+    fn dependencies_and_libraries_get_no_uninstall_command() {
+        let mut dep = result("numpy", Manager::Pip, Verdict::Unused);
+        dep.package.is_dependency = true;
+        assert!(uninstall_command(&dep).is_none(), "依赖不能单独卸载");
+
+        let mut lib = result("aiofiles", Manager::Pip, Verdict::Unused);
+        lib.package.binaries.clear();
+        assert!(uninstall_command(&lib).is_none(), "纯库等依赖图，先只可见");
+    }
+
+    #[test]
     fn write_script_file_adds_utf8_bom() {
         let dir = std::env::temp_dir().join(format!("oa_bom_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -411,6 +497,7 @@ mod tests {
             last_exec_days_ago: None,
             in_shell_config: false,
             newly_installed: false,
+            usage_unverifiable: false,
             evidence: vec![],
         }
     }
@@ -451,6 +538,27 @@ mod tests {
         );
         assert!(!only_fresh.contains("cargo uninstall"));
         assert!(only_fresh.contains("observation window"));
+    }
+
+    #[test]
+    fn unverifiable_library_packages_are_not_removal_candidates() {
+        let mut lib = result("numpy", Manager::Pip, Verdict::Unused);
+        lib.usage_unverifiable = true;
+        let results = vec![lib, result("dusty", Manager::Cargo, Verdict::Unused)];
+
+        // 脚本：pip 库不出现在卸载命令里，但要在跳过说明里点名
+        let s = generate_script(&results, &[], 30);
+        assert!(!s.contains("pip uninstall -y numpy"), "{s}");
+        assert!(s.contains("package(s) skipped"), "{s}");
+        assert!(s.contains("numpy"));
+        assert!(s.contains("cargo uninstall dusty"));
+        assert!(s.contains("1 removal candidate(s)"));
+
+        // 报告：unused 段只列可验证项；无法判断项单列且明示「不是清理候选」
+        let r = generate_report(&results, &[], 30);
+        assert!(r.contains("UNVERIFIED — packages whose usage is unobservable"));
+        assert!(r.contains("NOT removal candidates"));
+        assert!(r.contains("1 of the unused are marked"));
     }
 
     #[test]

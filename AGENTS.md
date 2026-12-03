@@ -6,14 +6,16 @@ Windows 孤儿包审计器：找出装了却长期不用的全局包（cargo/npm
 （CLI clean 生成脚本审阅后自跑，或 GUI 勾选 + 两步确认后执行），**绝无静默删除**。
 
 ## 怎么跑
-- 测试基线：`cargo test --workspace`；GUI 另建：`cd gui && cargo test`；采集端另建：`cd etw-capture && cargo test`
+- 测试基线：`cargo test --workspace`（core 136 + cli 3）；GUI 另建 `cd gui && cargo test`（26）；采集端另建 `cd etw-capture && cargo test`（11）——**合计 176**；`fmt --check` 与 clippy（含 etw release）三个 workspace 清零
 - 质量门禁：`cargo clippy --workspace --all-targets -- -D warnings`（gui/、etw-capture/ 目录内同样跑
   clippy）；CI（`.github/workflows/ci.yml`）与本地门禁逐字同构——**本地基线演进时必须同步 CI
   文件**（R8 加 etw release clippy 时漏同步，R11 审计发现 CI 防不住 R8 那类 bug）
 - 格式：`cargo fmt`（workspace 与 gui/、etw-capture/ 各跑一次；spikes/ 冻结不动）
 - CLI：`cargo run -p orphan-audit -- audit`（子命令 audit/status/clean/drift，全局 --json/--since/--ignore/--manager）
 - GUI：`cd gui && cargo run`（独立 workspace，避免 CLI 编译拖入 GPUI）
-- ETW 采集：`cd etw-capture && cargo run`（**管理员**；订阅 Kernel-Process 写 events.jsonl，Ctrl+C 停；设计见 etw-capture/DESIGN.md）
+- ETW 采集：**默认由 GUI 内嵌**——`orphan-audit-gui.exe` 释放并 `runas` 拉起 `%APPDATA%\orphan-audit\etw\etw-capture.exe`，
+  `--parent-pid` 看守 GUI 生命周期；独立 `cd etw-capture && cargo run` 仅用于前台/诊断（status/probe/deep，需管理员），
+  `install` 已退役。
 
 ## 技术栈
 Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui-pre 0.3.12
@@ -29,16 +31,48 @@ Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui
   确认态）；依赖包（is_dependency）与 ignore 列表永不进清理候选。
 - 改动纪律：最小改动、逐点验证（每改一点跑全测）、注释同步；提交前 lint 清零。
 - ETW 现状：`audit` 只消费 `events.jsonl`（`read_etw_log_since` 只取 `--since` 窗口内
-  事件）；采集端 `etw-capture/`（ferrisetw UserTrace，订阅 Kernel-Process）支持**常驻**
-  （`install` 子命令注册 ONLOGON 计划任务，本机已部署；任务设置已加固为电池容忍 +
-  无时限，日志 64MB 轮转）与前台手动两种形态；运行中重复 `install` 即升级；
-  `uninstall`/`status` 管理任务。`audit` 本身不开启追踪——文档/文案不得宣称
-  「提权即开启追踪」。
+  事件，坏时间戳行跳过并计数，**不再用 now 兜底**）；采集端 `etw-capture/` 用
+  legacy Process provider + 系统日志器（`KernelTrace`，`3D6FA8D0-FE05-11D0-9DDA-00C04FD7BA7C`，
+  opcode 1 = 进程创建），由 GUI 内嵌并以 `runas` 拉起；旧 ONLOGON 计划任务/`install`
+  已退役。采集端在落盘前过滤 `conhost/wevtutil/qqpytask/qqpyusercenter`，4688 轮询
+  15s（120s 查询窗、8 倍重叠），共享 64KB `EtwAppender` 每秒 flush。`audit` 本身不开启追踪。
+  4688 只写解释器事件，现在也带 `pid/ppid/image/session_id/user_sid`：SID 优先取
+  `SubjectUserSid`，session 按 PID 查；进程已退出时 session 留空，不阻塞判定。
 
 ## 当前状态与下一步
-- **133 测试全绿**（core 101 + cli 3 + gui 23 + etw-capture 6；此前「113」口径
-  漏计 etw-capture 的 6 个，R10 起改全量口径）、三 workspace clippy/fmt 清零
-  （etw-capture 另跑 release 配置 clippy——GUI 子系统/AttachConsole 代码只在 release 编译）。
+- **176 测试全绿**（core 136 + cli 3 + gui 26 + etw-capture 11；2026-12-03 使用图改造与
+  4688 身份补齐后复核）、三 workspace clippy/fmt 清零（GUI 需 `fxc.exe`，本机已装）。
+- **2026-12-03 第三轮（4688 身份 + release CI）**：4688 解释器事件补 `pid/ppid/完整
+  image/session_id/user_sid`，SID 取 `SubjectUserSid`、session 按 PID 查；PR CI 在
+  etw-capture release 之后定位 Windows SDK 的 x64 `fxc.exe` 并真编 GUI release，
+  tag 发布作业同样补该步骤；README 写明 fxc 前置；`.gitignore` 加 `dist/`；根
+  `Cargo.toml` 无用 `authors` 删除。详见 `doc/IMPLEMENTATION-2026-12-03-usage-graph.md`
+  第十节，审计状态见 `doc/AUDIT-REPORT-2026-12-03.md`。
+- **2026-12-03 使用图改造**（实现记录 `doc/IMPLEMENTATION-2026-12-03-usage-graph.md`，
+  规划 `doc/PLAN-2026-12-03-usage-graph.md`）：覆盖账本 + `usage_unverifiable`；
+  import 按 `origin`/解释器环境精确归属（ModuleIndex）；pip 全量发行包可见；
+  `requires`/`required_by` 依赖图持久化；进程角色过滤扫描器/安装器；自噪声剔除；
+  事件压缩 + VACUUM；GUI 四档视图筛选（全部/根包/可删/未知，默认根包）；
+  ETW v2（pid/ppid/image/parent_image/session_id/user_sid）并落库；
+  JSON schema v2（`--json-v2`，results/coverage/removal）；PATH shadowed 标注；
+  CLI `coverage`/`deps`/`why`。本机 369 包（283 被依赖 / 279 纯库），
+  审计 147–159s→约 3–13s（复跑 3.1s），DB 102MB→1.45MB，usage_events 29 万→约 5,500。
+  **仍未做**：ETW End-duration、trial 会话（两个折扣规则保留）、
+  阶段 5 Sysmon/BAM/Prefetch/项目静态 import。
+- **2026-11-24 准确性/性能/占用优化**（实现记录 `doc/OPTIMIZATION-2026-11-24.md`）：
+  ETW 坏时间戳不再回退 now、流式读取 + 坏行统计、`EtwRecord` 用 String 修复转义
+  多行命令误判、64KB 批量写；采集端过滤 4 类系统噪声、4688 5s→15s；清单采集器
+  并行 + pip 解释器并行 + `--manager` 采集层前置；`module_to_package_map` 按
+  dist-info 归属修复共享 site-packages「首包通吃」；命令行归因预计算 2.249s→61ms；
+  release 三产物 strip。同一日志旧/新 CLI 交错中位数 7.25→5.55s，33 包 0 verdict
+  差异；147 测试全绿；GUI 43.68→31.80MB、CLI 5.99→4.38MB、采集端 5.77→4.15MB。
+  已部署新 GUI（capture 心跳 `filtered` 生效）；旧 ETW 日志/旧副本未清。
+- **当前运行态（2026-12-03 14:29）**：GUI 单文件 + 内嵌采集端，release 已重新打包并
+  从 `gui/target/release/orphan-audit-gui.exe` 启动（PID 54432）；采集端
+  `etw-capture.exe`（含 4688 身份补丁，4,349,440 字节，PID 75552）常驻，
+  `capture.log` 有新会话，`events.jsonl` 已出现 pid/ppid/image/parent_image 字段。
+  import hooks 已部署 6/6 Python 解释器 + 2/2 uv tool venv，Node `NODE_OPTIONS` 已挂；
+  `fxc.exe` 已装到用户 PATH。旧的 4688 补丁前 GUI/采集端已停止，不再有双采集端。
 - v0.2.0（tag 9f8ec21）之后累计**二十六个批次**（已随 v0.3.0 提交发布）：
   ① GUI 美化（exe 图标、「？」悬停说明体系、仪表盘点击筛选、斑马表格）；
   ② 采集修复（npm Windows 静默为空 → 纯文件系统采集；winget 便携包采集器；
@@ -95,8 +129,9 @@ Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui
   .IPGSD），实测 11s 6500 行 → 24 行；deep 用独立会话名（run_deep 曾误清常驻
   TRACE_NAME，已修）。**④ PSReadLine 伪时间戳**——无时间戳历史按 (mtime-created)/
   行数线性插值每行使用时间（EXTENDED_HISTORY 真时间戳仍优先）。
-  **部署状态：hooks 已装 4 解释器 + NODE_OPTIONS（重开终端生效）；4688 链路已启用
-  且实机验证（node/python 事件带命令行落盘）；capture 新 exe 已 install。**
+  **当时部署状态（历史，已过期）：hooks 曾装 4 解释器 + NODE_OPTIONS；capture 曾以
+  ONLOGON 计划任务 install。2026-11-24 当前态：hooks 0/6、import 日志未创建（默认不开），
+  capture 由 GUI 内嵌拉起，旧计划任务已删除。**
   ⑪ 第六轮审计修复（`$project-audit` 产出 `doc/AUDIT-REPORT-2026-11-20-R6.md`，
   11 建议，R1-R11 当日全实施 + 部署）：**R1** `owns_binary` 大小写不敏感（Windows
   命令名不区分大小写，`RG`/`rg` 不同判 = 丢全部使用证据误判可删，最危险方向）；

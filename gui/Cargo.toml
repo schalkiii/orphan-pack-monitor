@@ -8,8 +8,23 @@ description = "GPUI desktop GUI for orphan-audit"
 gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false, features = ["windows-manifest"] }
 gpui-pre-platform = "=0.3.12"
 orphan-audit-core = { path = "../crates/core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tray-icon = { version = "0.26.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 winresource = "0.1"
 
 [workspace]
+
+[profile.release]
+# Ship without PDB-ish symbol tables; runtime behavior unchanged.
+strip = "symbols"

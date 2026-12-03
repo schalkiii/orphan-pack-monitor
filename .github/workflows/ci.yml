@@ -59,6 +59,21 @@ jobs:
       - name: Build (etw-capture, release)
         working-directory: etw-capture
         run: cargo build --release
+      # GUI release 必须真编一遍：build.rs 会把上面的采集端嵌进 exe，且 release
+      # 才走 windows_subsystem/AttachConsole 路径。fxc 是 gpui 的构建前置，
+      # windows-latest 的 SDK 里有但未必在 PATH，先定位再构建。
+      - name: Locate fxc (Windows SDK)
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\fxc\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $fxc) { throw "fxc.exe not found; install Windows SDK" }
+          Split-Path $fxc.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build (gui, release)
+        working-directory: gui
+        run: cargo build --release
 
   # advisory：core/cli 的 Unix 分支（cfg(not(windows)) 回退路径）从未在任何
   # 平台验证过编译——本地交叉实验卡在 libsqlite3-sys 的 C 交叉工具链，
@@ -87,6 +102,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Locate fxc (Windows SDK)
+        shell: pwsh
+        run: |
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter fxc.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\fxc\.exe$' } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+          if (-not $fxc) { throw "fxc.exe not found; install Windows SDK" }
+          Split-Path $fxc.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Build release binaries
         run: |
           cargo build --release

@@ -55,6 +55,8 @@ impl Store {
                 size_bytes INTEGER,
                 confidence TEXT NOT NULL,
                 is_dependency INTEGER NOT NULL DEFAULT 0,
+                requires TEXT NOT NULL DEFAULT '[]',
+                required_by TEXT NOT NULL DEFAULT '[]',
                 install_key TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (name, manager, install_key)
             );
@@ -65,7 +67,13 @@ impl Store {
                 source TEXT NOT NULL,
                 command_line TEXT,
                 parent TEXT,
-                count INTEGER NOT NULL DEFAULT 1
+                count INTEGER NOT NULL DEFAULT 1,
+                pid INTEGER,
+                ppid INTEGER,
+                image TEXT,
+                parent_image TEXT,
+                session_id INTEGER,
+                user_sid TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_events_binary ON usage_events(binary);
             CREATE INDEX IF NOT EXISTS idx_events_time ON usage_events(occurred_at);
@@ -85,6 +93,42 @@ impl Store {
             "#,
         )?;
         self.migrate_legacy_multi_install()?;
+        self.migrate_dependency_columns()?;
+        self.migrate_event_columns()?;
+        Ok(())
+    }
+
+    /// 2026-12-03 第二轮：v2 事件字段落库。旧库按列补齐；旧行读回为 None。
+    /// 幂等，和 packages 的依赖列迁移同一套路。
+    fn migrate_event_columns(&self) -> Result<()> {
+        for (column, ty) in [
+            ("pid", "INTEGER"),
+            ("ppid", "INTEGER"),
+            ("image", "TEXT"),
+            ("parent_image", "TEXT"),
+            ("session_id", "INTEGER"),
+            ("user_sid", "TEXT"),
+        ] {
+            if !self.has_column("usage_events", column)? {
+                self.conn.execute(
+                    &format!("ALTER TABLE usage_events ADD COLUMN {column} {ty}"),
+                    [],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 阶段 3 新增依赖图两列：旧库补列，默认空数组。幂等。
+    fn migrate_dependency_columns(&self) -> Result<()> {
+        for column in ["requires", "required_by"] {
+            if !self.has_column("packages", column)? {
+                self.conn.execute(
+                    &format!("ALTER TABLE packages ADD COLUMN {column} TEXT NOT NULL DEFAULT '[]'"),
+                    [],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -111,12 +155,15 @@ impl Store {
                 size_bytes INTEGER,
                 confidence TEXT NOT NULL,
                 is_dependency INTEGER NOT NULL DEFAULT 0,
+                requires TEXT NOT NULL DEFAULT '[]',
+                required_by TEXT NOT NULL DEFAULT '[]',
                 install_key TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (name, manager, install_key)
             );
             INSERT INTO packages_new
                 SELECT name, manager, version, binaries, install_path, installed_at,
-                       size_bytes, confidence, is_dependency, IFNULL(install_path, '')
+                       size_bytes, confidence, is_dependency, '[]', '[]',
+                       IFNULL(install_path, '')
                 FROM packages;
             DROP TABLE packages;
             ALTER TABLE packages_new RENAME TO packages;
@@ -165,8 +212,8 @@ impl Store {
             let mut stmt = tx.prepare(
                 r#"INSERT INTO packages
                    (name, manager, version, binaries, install_path, installed_at,
-                    size_bytes, confidence, is_dependency, install_key)
-                   VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"#,
+                    size_bytes, confidence, is_dependency, requires, required_by, install_key)
+                   VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"#,
             )?;
             for p in packages {
                 stmt.execute(params![
@@ -181,6 +228,8 @@ impl Store {
                     p.size_bytes.map(|x| x as i64),
                     conf_str(p.confidence),
                     p.is_dependency as i32,
+                    serde_json::to_string(&p.requires)?,
+                    serde_json::to_string(&p.required_by)?,
                     install_key(p),
                 ])?;
             }
@@ -188,8 +237,9 @@ impl Store {
         {
             let mut stmt = tx.prepare(
                 r#"INSERT INTO usage_events
-                   (binary, occurred_at, source, command_line, parent, count)
-                   VALUES (?1,?2,?3,?4,?5,?6)"#,
+                   (binary, occurred_at, source, command_line, parent, count,
+                    pid, ppid, image, parent_image, session_id, user_sid)
+                   VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"#,
             )?;
             for e in events {
                 stmt.execute(params![
@@ -199,11 +249,32 @@ impl Store {
                     e.command_line,
                     e.parent,
                     e.count,
+                    e.pid,
+                    e.ppid,
+                    e.image,
+                    e.parent_image,
+                    e.session_id,
+                    e.user_sid,
                 ])?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// 全量重写会把旧页留在 freelist 里，SQLite 文件本身不缩。空闲页超过
+    /// 三成时 VACUUM 一次：实测 30 万条原始事件重写后 5,235 行、102MB 文件里
+    /// 25,772/26,154 页是空的，VACUUM 后回到 1.5MB 量级。
+    pub fn vacuum_if_bloated(&self) -> Result<bool> {
+        let page_count: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let free: i64 = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        if page_count > 0 && free * 100 / page_count >= 30 {
+            self.conn.execute_batch("VACUUM")?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// 保存一次判定快照。snapshot_id 建议为 YYYY-MM。
@@ -312,7 +383,9 @@ impl Store {
     /// 读取全部使用事件（离线模式重建判定用；对应 replace_inventory 写入的行）。
     pub fn events(&self) -> Result<Vec<crate::model::UsageEvent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT binary, occurred_at, source, command_line, parent, count FROM usage_events",
+            "SELECT binary, occurred_at, source, command_line, parent, count,
+                    pid, ppid, image, parent_image, session_id, user_sid
+             FROM usage_events",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -322,10 +395,30 @@ impl Store {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         })?;
         let mut events = Vec::new();
-        for (binary, occurred_at, source, command_line, parent, count) in rows.flatten() {
+        for (
+            binary,
+            occurred_at,
+            source,
+            command_line,
+            parent,
+            count,
+            pid,
+            ppid,
+            image,
+            parent_image,
+            session_id,
+            user_sid,
+        ) in rows.flatten()
+        {
             // 未知来源（老库/手改数据）跳过该行，不影响其余事件
             let Some(source) = parse_source(&source) else {
                 continue;
@@ -337,6 +430,12 @@ impl Store {
             ev.command_line = command_line;
             ev.parent = parent;
             ev.count = count.max(1) as u32;
+            ev.pid = pid.and_then(|x| u32::try_from(x).ok());
+            ev.ppid = ppid.and_then(|x| u32::try_from(x).ok());
+            ev.image_path = image;
+            ev.parent_image = parent_image;
+            ev.session_id = session_id.and_then(|x| u32::try_from(x).ok());
+            ev.user_sid = user_sid;
             events.push(ev);
         }
         Ok(events)
@@ -346,7 +445,8 @@ impl Store {
     pub fn packages(&self) -> Result<Vec<Package>> {
         let mut stmt = self.conn.prepare(
             "SELECT name, manager, version, binaries, install_path, installed_at,
-                    size_bytes, confidence, is_dependency FROM packages ORDER BY manager, name",
+                    size_bytes, confidence, is_dependency, requires, required_by
+             FROM packages ORDER BY manager, name",
         )?;
         let rows = stmt.query_map([], |r| {
             let manager = parse_manager(&r.get::<_, String>(1)?)?;
@@ -369,6 +469,8 @@ impl Store {
             p.size_bytes = r.get::<_, Option<i64>>(6)?.map(|x| x as u64);
             p.confidence = parse_confidence(&r.get::<_, String>(7)?)?;
             p.is_dependency = r.get::<_, i32>(8)? != 0;
+            p.requires = serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default();
+            p.required_by = serde_json::from_str(&r.get::<_, String>(10)?).unwrap_or_default();
             p.binaries = binaries;
             Ok(p)
         })?;
@@ -396,6 +498,12 @@ pub struct UsageEventRow {
     pub command_line: Option<String>,
     pub parent: Option<String>,
     pub count: u32,
+    pub pid: Option<u32>,
+    pub ppid: Option<u32>,
+    pub image: Option<String>,
+    pub parent_image: Option<String>,
+    pub session_id: Option<u32>,
+    pub user_sid: Option<String>,
 }
 
 impl From<&crate::model::UsageEvent> for UsageEventRow {
@@ -407,6 +515,12 @@ impl From<&crate::model::UsageEvent> for UsageEventRow {
             command_line: e.command_line.clone(),
             parent: e.parent.clone(),
             count: e.count,
+            pid: e.pid,
+            ppid: e.ppid,
+            image: e.image_path.clone(),
+            parent_image: e.parent_image.clone(),
+            session_id: e.session_id,
+            user_sid: e.user_sid.clone(),
         }
     }
 }
@@ -467,6 +581,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_usage_events_table_gets_v2_columns() {
+        let dir = std::env::temp_dir().join(format!("oa_store_mig_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.db");
+        {
+            // 模拟 2026-12-03 之前的 6 列库：没有 pid/image/session/SID
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE usage_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    binary TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    command_line TEXT,
+                    parent TEXT,
+                    count INTEGER NOT NULL DEFAULT 1
+                );",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let cols: Vec<String> = store
+            .conn
+            .prepare("PRAGMA table_info(usage_events)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .flatten()
+            .collect();
+        for c in [
+            "pid",
+            "ppid",
+            "image",
+            "parent_image",
+            "session_id",
+            "user_sid",
+        ] {
+            assert!(cols.iter().any(|x| x == c), "missing column {c}: {cols:?}");
+        }
+
+        let mut ev =
+            crate::model::UsageEvent::new("uv", Utc::now(), crate::model::SignalSource::Etw);
+        ev.pid = Some(7);
+        ev.session_id = Some(1);
+        ev.user_sid = Some("S-1-5-21-x".into());
+        store
+            .replace_inventory(&[], &[UsageEventRow::from(&ev)])
+            .unwrap();
+        let back = store.events().unwrap();
+        assert_eq!(back[0].pid, Some(7));
+        assert_eq!(back[0].session_id, Some(1));
+        assert_eq!(back[0].user_sid.as_deref(), Some("S-1-5-21-x"));
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn store_roundtrip_snapshot_and_drift() {
         let store = Store::in_memory().unwrap();
         let mut p = Package::new("dusty", Manager::Cargo);
@@ -480,6 +651,7 @@ mod tests {
             last_exec_days_ago: None,
             in_shell_config: false,
             newly_installed: false,
+            usage_unverifiable: false,
             evidence: vec![],
         };
         store
@@ -515,6 +687,7 @@ mod tests {
                 last_exec_days_ago: None,
                 in_shell_config: false,
                 newly_installed: false,
+                usage_unverifiable: false,
                 evidence: vec![],
             }
         };
@@ -562,6 +735,7 @@ mod tests {
             last_exec_days_ago: None,
             in_shell_config: false,
             newly_installed: false,
+            usage_unverifiable: false,
             evidence: vec![],
         };
         // 2026-06 active，2026-07/08/09 连续 unused
@@ -671,6 +845,7 @@ mod tests {
                 last_exec_days_ago: None,
                 in_shell_config: false,
                 newly_installed: false,
+                usage_unverifiable: false,
                 evidence: vec![],
             }
         };

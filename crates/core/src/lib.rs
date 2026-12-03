@@ -12,12 +12,14 @@
 //! 设计约束：core 不依赖任何 GUI 框架，可独立作为 CLI / 库使用。
 
 pub mod actions;
+pub mod coverage;
 pub mod etw;
 #[cfg(windows)]
 pub mod hooks;
 pub mod imports;
 pub mod inventory;
 pub mod model;
+pub mod role;
 pub mod signals;
 pub mod store;
 pub mod verdict;
@@ -48,6 +50,73 @@ pub struct AuditReport {
     /// npm 卸载残骸（孤儿启动器）：不属于任何包、不进五档判定，
     /// 只进警告与 clean 脚本的残骸清理段（检测语义见 inventory::npm_orphan_shims）。
     pub orphan_shims: Vec<model::OrphanShim>,
+    /// 观测覆盖账本：每个通道看了多久、哪里有洞。覆盖不足时
+    /// `VerdictResult::usage_unverifiable` 会被置位，包不得进入清理候选。
+    pub coverage: coverage::CoverageLedger,
+}
+
+impl AuditReport {
+    /// JSON schema v2 的单包“可删资格”：必须是 unused、证据可观测、且 core 能给出
+    /// 卸载命令；active/indirect/unverifiable/依赖/纯库一律 false。
+    fn json_removal_candidate(r: &model::VerdictResult) -> bool {
+        r.verdict == model::Verdict::Unused
+            && !r.usage_unverifiable
+            && crate::actions::uninstall_command(r).is_some()
+    }
+
+    /// JSON schema v2：把「使用结论 / 覆盖 / 清理资格」拆成三个顶层块。
+    /// 旧 `--json` 仍是 results 数组（兼容一个版本）；新消费者用 `--json-v2`。
+    /// `removal` 只陈述资格，不生成命令（命令仍在 clean/actions 层）。
+    pub fn to_json_v2(&self) -> serde_json::Value {
+        let channel = |c: &coverage::ChannelCoverage| {
+            serde_json::json!({
+                "status": c.status.as_str(),
+                "note": c.note,
+                "covered_days": c.covered_days(self.coverage.window_start, self.coverage.window_end),
+                "spans": c.spans.iter().map(|s| serde_json::json!({
+                    "start": s.start.to_rfc3339(),
+                    "end": s.end.to_rfc3339(),
+                })).collect::<Vec<_>>(),
+            })
+        };
+        let removal: Vec<serde_json::Value> = self
+            .results
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "name": r.package.name,
+                    "manager": r.package.manager,
+                    "verdict": r.verdict,
+                    "candidate": Self::json_removal_candidate(r),
+                    "reason": if r.usage_unverifiable {
+                        "usage unverifiable: observation coverage is insufficient"
+                    } else if r.package.is_dependency {
+                        "dependency: required by another installed package"
+                    } else if r.package.binaries.is_empty() {
+                        "library: no command-line entry"
+                    } else if r.verdict != model::Verdict::Unused {
+                        "not unused in this window"
+                    } else {
+                        "unused and removable"
+                    },
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "schema": 2,
+            "results": self.results,
+            "coverage": {
+                "window_start": self.coverage.window_start.to_rfc3339(),
+                "window_end": self.coverage.window_end.to_rfc3339(),
+                "process": channel(&self.coverage.process),
+                "import": channel(&self.coverage.import),
+                "history": channel(&self.coverage.history),
+                "file_touch": channel(&self.coverage.file_touch),
+            },
+            "removal": removal,
+            "warnings": self.warnings,
+        })
+    }
 }
 
 /// 执行一次完整审计（默认数据目录）。
@@ -68,12 +137,31 @@ pub fn default_db_path() -> PathBuf {
 /// 可指定数据库路径的审计入口（便于测试与 GUI 复用）。
 pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditReport> {
     let mut warnings = Vec::new();
+    let timing_on = std::env::var_os("ORPHAN_AUDIT_TIMING").is_some();
+    let audit_start = std::time::Instant::now();
+    let mut last_mark = audit_start;
+    let mut mark = |name: &str| {
+        if timing_on {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "[timing] audit {name}: stage={:?} total={:?}",
+                now.duration_since(last_mark),
+                now.duration_since(audit_start)
+            );
+            last_mark = now;
+        }
+    };
 
     // 1. 采集包清单 + 兜底填充安装时间（采集器拿不到 installed_at 的管理器，
     //    用二进制文件创建时间近似；新装观察期依赖该字段）
-    let (mut packages, collect_warnings) = inventory::collect_all();
+    let (mut packages, collect_warnings) = if config.managers.is_empty() {
+        inventory::collect_all()
+    } else {
+        inventory::collect_selected(&config.managers)
+    };
     warnings.extend(collect_warnings);
     fill_installed_at(&mut packages);
+    mark("inventory");
 
     // 2. 采集信号
     let mut history = signals::collect_history();
@@ -88,6 +176,7 @@ pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditRep
             orphan_shims.len()
         ));
     }
+    mark("history+shims");
 
     // 2b. ETW 事件（消费端视角）：先读日志——窗口内读到事件（如常驻采集在写、
     // 当前终端未提权）即视为可用；读不到才回退环境探测（未提权/非 Windows）
@@ -95,15 +184,24 @@ pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditRep
     let mut all_events: Vec<UsageEvent> = std::mem::take(&mut history.events);
     let mut etw_events = 0usize;
     let mut etw_newest: Option<chrono::DateTime<Utc>> = None;
-    let since = Utc::now() - chrono::Duration::days(config.since_days as i64 + 1);
+    let audit_now = Utc::now();
+    let since = audit_now - chrono::Duration::days(config.since_days as i64 + 1);
+    let window_start = audit_now - chrono::Duration::days(config.since_days as i64);
     if let Some(log) = etw::default_log_path() {
         // 只取 since 窗口内事件（放宽 1 天容差）：常驻采集后日志无限增长，
         // 窗口外 ETW 事件不影响判定，全量读入只会拖慢审计并撑大 usage_events 表
-        match etw::read_etw_log_since(&log, Some(since)) {
-            Ok(evs) => {
-                etw_events = evs.len();
-                etw_newest = evs.iter().map(|e| e.timestamp).max();
-                all_events.extend(evs);
+        match etw::read_etw_log_since_report(&log, Some(since)) {
+            Ok(read) => {
+                etw_events = read.events.len();
+                etw_newest = read.events.iter().map(|e| e.timestamp).max();
+                all_events.extend(read.events);
+                if read.stats.malformed > 0 || read.stats.invalid_timestamp > 0 {
+                    warnings.push(format!(
+                        "[etw] skipped {} malformed line(s) and {} line(s) with invalid timestamps \
+                         (no current-time fallback)",
+                        read.stats.malformed, read.stats.invalid_timestamp
+                    ));
+                }
             }
             Err(e) => warnings.push(format!("[etw] log read failed: {e:#}")),
         }
@@ -115,18 +213,21 @@ pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditRep
         warnings.push(w);
     }
     let degraded = !tracker.available;
+    mark("etw-read");
 
-    // 2b'. import 钩子事件 + 命令行归因：import 事件天然按模块归因（python 侧
-    // 经 top_level.txt 映射到发行包名）；ETW 事件里解释器进程（node/python）
-    // 的命令行含包路径或 `-m 模块` 时补一条包级事件——ETW 自身的 binary
-    // 只是镜像名，对纯库包完全无法归因
+    // 2b'. import 钩子事件 + 命令行归因：先把「模块 / 文件路径 → 发行包」
+    // 的身份索引建好（RECORD 精确路径优先，top_level 只做旧日志兜底），
+    // 再让原始 import 事件过索引——旧实现只对带命令行的 ETW 做映射，
+    // 29 万条 import 从未过表，这是最大的归因漏洞。
+    let module_index = imports::ModuleIndex::build(&packages);
+    mark("module-index");
     if let Some(ilog) = imports::default_import_log_path() {
         // 日志缺失 + 钩子在装 = import 证据静默死亡（实机：安全代理整文件隔离，
         // 见 imports::import_log_warning 注释）——降级必须显式
         if let Some(w) = imports::import_log_warning(&ilog, imports::hooks_installed()) {
             warnings.push(w);
         }
-        match imports::read_import_events_since(&ilog, Some(since)) {
+        match imports::read_import_events_since_indexed(&ilog, Some(since), &module_index) {
             Ok(evs) => all_events.extend(evs),
             Err(e) => warnings.push(format!("[imports] log read failed: {e:#}")),
         }
@@ -143,17 +244,47 @@ pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditRep
             }
         }
     }
-    let module_map = imports::module_to_package_map(&packages);
+    let module_map = module_index.module_map();
     all_events.extend(imports::attribute_cmdline(
         &all_events,
         &packages,
         &module_map,
     ));
+    mark("cmdline-attribution");
+    // 2b''. 自噪声：审计工具自己跑的采集子进程（uv/pip list、node、python 探测）
+    // 会被 ETW 记成包的使用证据。实测 uv 被自测进程刷出 102 次「执行」，
+    // 让一个一周前才装的包直接 active——这不是用户使用，必须在判定前剔掉。
+    let self_noise = all_events.iter().filter(|e| is_self_tool_event(e)).count();
+    if self_noise > 0 {
+        all_events.retain(|e| !is_self_tool_event(e));
+        warnings.push(format!(
+            "[etw] {self_noise} self-tool executions ignored (audit's own inventory probes)"
+        ));
+    }
 
-    // 2c. atime 探测（弱信号）—— 按管理器推断 bin 路径，逐 bin 取最新访问时间
+    // 2c. atime 探测（弱信号）—— 按管理器推断 bin 路径，逐 bin 取最新访问时间。
+    // 已有 ETW/import 执行证据的包不再探 atime：atime 更弱且更容易被扫盘污染，
+    // 对已有强证据的包重复探测只会增加文件元数据访问（实测多环境 369 包时
+    // atime 阶段从 0.25s 涨到 12.8s，主要浪费在这里）。
     if let Some(atime_on) = signals::atime_enabled() {
         if atime_on {
+            let strong: std::collections::HashSet<String> = all_events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.source,
+                        model::SignalSource::Etw | model::SignalSource::Import
+                    )
+                })
+                .map(|e| e.binary.to_ascii_lowercase())
+                .collect();
             for p in &packages {
+                if p.binaries
+                    .iter()
+                    .any(|b| strong.contains(&b.to_ascii_lowercase()))
+                {
+                    continue;
+                }
                 for b in &p.binaries {
                     let candidates = atime_candidate_paths(p, b);
                     if let Some(ev) = signals::probe_atime(&candidates, b) {
@@ -177,7 +308,23 @@ pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditRep
     } else {
         warnings.push("[atime] could not determine last-access state; atime signal skipped".into());
     }
-
+    mark("atime");
+    // 2c'. 覆盖账本：先回答“采集器看了多久”，再让判定层决定能不能说 unused。
+    // 这一步不改变任何事件，只把“观测者是否存在”显式化。
+    let coverage = coverage::CoverageLedger::build(
+        window_start,
+        audit_now,
+        etw::default_capture_log_path().as_deref(),
+        imports::default_import_log_path().as_deref(),
+        imports::hooks_installed(),
+        &all_events,
+    );
+    if coverage.process.status != coverage::CoverageStatus::Sufficient {
+        warnings.push(format!(
+            "[coverage] {} — 覆盖不足的 unused 会标成“无法判断”，不进入清理候选",
+            coverage.summary()
+        ));
+    }
     // 2d. 探测爆发折扣（先于扫盘折扣：atime 折扣的保护规则只认存活的 ETW
     // 事件，探测爆发必须先剔）：agent/安全工具批量冒烟 CLI 会把一串 1× 执行
     // 记成使用证据（实机取证见 signals::discount_probe_bursts 注释）
@@ -197,6 +344,7 @@ pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditRep
             "[atime] {swept} access-time hits look like scanner sweeps; discounted"
         ));
     }
+    mark("discounts");
 
     // 3. 判定
     let mut results = verdict::evaluate_all(
@@ -208,14 +356,32 @@ pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditRep
         Utc::now(),
     );
 
+    // 3a. 覆盖账本落到每个结论：没有执行观测时，“窗口内无记录”只是没看见。
+    // 这是阶段 0 的核心——不再让 5.2% 覆盖下的 unused 进入清理候选。
+    mark_unverifiable(&mut results, &coverage);
+    mark("verdict");
+    if results.iter().any(|r| r.usage_unverifiable) {
+        warnings.push(
+            "[coverage] some unused packages are marked “无法判断” because the audit window \
+             was not fully observed — they are excluded from removal candidates"
+                .into(),
+        );
+    }
+
     // 4. 持久化（失败不致命，仅警告）。漂移富化在 save_snapshot 之前：
     // 快照里也要带上漂移证据，且查询只看更早的快照（当前快照被排除）
     match store::Store::open(db_path) {
         Ok(st) => {
+            // 落盘前按「命令 + 来源 + 父进程 + 日期」压成计数行：30 万条原始
+            // 事件每次审计全量重写会让库涨到 100MB+、store 阶段 30 秒。
+            // 判定只需要次数/日期/父进程，离线回放同样够用。
+            let stored = compact_events(&all_events);
             let rows: Vec<store::UsageEventRow> =
-                all_events.iter().map(store::UsageEventRow::from).collect();
+                stored.iter().map(store::UsageEventRow::from).collect();
             if let Err(e) = st.replace_inventory(&packages, &rows) {
                 warnings.push(format!("[store] inventory save failed: {e:#}"));
+            } else if let Err(e) = st.vacuum_if_bloated() {
+                warnings.push(format!("[store] vacuum failed: {e:#}"));
             }
             let snapshot = Utc::now().format("%Y-%m").to_string();
             enrich_with_drift(&mut results, &st, &snapshot);
@@ -225,6 +391,7 @@ pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditRep
         }
         Err(e) => warnings.push(format!("[store] open failed: {e:#}")),
     }
+    mark("store");
 
     // 零事件即提示（不看 degraded）：提权环境下 tracker 也会报 available
     // （probe_status 只查提权不查采集），若按 degraded 判断，提权 + 采集端
@@ -238,33 +405,117 @@ pub fn audit_with_paths(config: &AuditConfig, db_path: &Path) -> Result<AuditRep
         );
     }
 
+    // 多环境检测的可观测面：重查一遍 prefix/解释器（纯 fs 读 + 一次 py -0p，
+    // 开销可忽略），让 GUI/CLI 能展示「检测到了几处 node / python」
+    let detected_envs: Vec<model::DetectedEnv> = inventory::npm_global_prefixes()
+        .into_iter()
+        .map(|path| model::DetectedEnv {
+            kind: model::EnvKind::NpmPrefix,
+            path,
+        })
+        .chain(
+            inventory::python_interpreters()
+                .into_iter()
+                .map(|path| model::DetectedEnv {
+                    kind: model::EnvKind::Python,
+                    path,
+                }),
+        )
+        .collect();
+    mark("detected-envs");
+
     Ok(AuditReport {
         results,
         config: config.clone(),
-        // 多环境检测的可观测面：重查一遍 prefix/解释器（纯 fs 读 + 一次 py -0p，
-        // 开销可忽略），让 GUI/CLI 能展示「检测到了几处 node / python」
-        detected_envs: inventory::npm_global_prefixes()
-            .into_iter()
-            .map(|path| model::DetectedEnv {
-                kind: model::EnvKind::NpmPrefix,
-                path,
-            })
-            .chain(
-                inventory::python_interpreters()
-                    .into_iter()
-                    .map(|path| model::DetectedEnv {
-                        kind: model::EnvKind::Python,
-                        path,
-                    }),
-            )
-            .collect(),
+        detected_envs,
         warnings,
         history_sources: history.sources_used,
         history_total: history.total_entries,
         tracker,
         degraded,
         orphan_shims,
+        coverage,
     })
+}
+
+/// 落盘压缩：同一命令、来源、父进程、同一天的事件合并成一行计数。
+/// 这不会改变本次审计的任何判定（本次仍用原始事件），只影响离线回放库；
+/// 30 万条 import/ETW 事件实测压到万级，库从 100MB+ 降到几十 MB。
+fn compact_events(events: &[model::UsageEvent]) -> Vec<model::UsageEvent> {
+    use std::collections::HashMap;
+    // 会话和用户也进 key：同一二进制同一天被两个用户/会话跑过，不能合并成
+    // 一行只留第一个 SID——那会把“谁在用”直接抹掉。多出的行数很小（本机
+    // session 只有 0/1，SID 个位数），换回身份可核对。
+    type Key = (
+        String,
+        model::SignalSource,
+        Option<String>,
+        String,
+        Option<u32>,
+        Option<String>,
+    );
+    let mut map: HashMap<Key, model::UsageEvent> = HashMap::new();
+    for e in events {
+        let key = (
+            e.binary.to_ascii_lowercase(),
+            e.source,
+            e.parent.clone(),
+            e.timestamp.format("%Y-%m-%d").to_string(),
+            e.session_id,
+            e.user_sid.clone(),
+        );
+        match map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let row = o.get_mut();
+                row.count = row.count.saturating_add(e.count.max(1));
+                if e.timestamp > row.timestamp {
+                    row.timestamp = e.timestamp;
+                }
+                if row.command_line.is_none() {
+                    row.command_line = e.command_line.clone();
+                }
+                if row.parent_image.is_none() {
+                    row.parent_image = e.parent_image.clone();
+                }
+                if row.image_path.is_none() {
+                    row.image_path = e.image_path.clone();
+                }
+                row.pid = row.pid.or(e.pid);
+                row.ppid = row.ppid.or(e.ppid);
+                row.session_id = row.session_id.or(e.session_id);
+                if row.user_sid.is_none() {
+                    row.user_sid = e.user_sid.clone();
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut row = e.clone();
+                row.count = e.count.max(1);
+                v.insert(row);
+            }
+        }
+    }
+    map.into_values().collect()
+}
+
+/// 审计工具自己拉起的进程（采集子进程、自测二进制）算“使用”吗？不算。
+/// ETW 的 parent 字段能识别：父进程名带 `orphan-audit`。也覆盖 binary 本身
+/// 就是审计工具的情况（自测产物）。
+fn is_self_tool_event(e: &model::UsageEvent) -> bool {
+    let parent = e.parent.as_deref().unwrap_or("").to_ascii_lowercase();
+    let parent_image = e.parent_image.as_deref().unwrap_or("").to_ascii_lowercase();
+    let binary = e.binary.to_ascii_lowercase();
+    let image = e.image_path.as_deref().unwrap_or("").to_ascii_lowercase();
+    parent.contains("orphan-audit")
+        || parent.contains("orphan_audit")
+        || parent.contains("collect_timing")
+        || parent_image.contains("orphan-audit")
+        || parent_image.contains("orphan_audit")
+        || parent_image.contains("collect_timing")
+        || binary.contains("orphan-audit")
+        || binary.contains("orphan_audit")
+        || image.contains("orphan-audit")
+        || image.contains("orphan_audit")
+        || image.contains("collect_timing")
 }
 
 /// ETW 事件新鲜度警告：最新事件距 now 超过窗口的 1/4 且至少 2 天时，
@@ -330,7 +581,7 @@ pub fn report_from_store(db_path: &Path, config: &AuditConfig) -> Result<AuditRe
             "[atime] {swept} access-time hits look like scanner sweeps; discounted"
         ));
     }
-    let results = verdict::evaluate_all(
+    let mut results = verdict::evaluate_all(
         &packages,
         &events,
         &empty_index,
@@ -338,6 +589,17 @@ pub fn report_from_store(db_path: &Path, config: &AuditConfig) -> Result<AuditRe
         history_total,
         Utc::now(),
     );
+    let audit_now = Utc::now();
+    let window_start = audit_now - chrono::Duration::days(config.since_days as i64);
+    let coverage = coverage::CoverageLedger::offline(window_start, audit_now, &events);
+    mark_unverifiable(&mut results, &coverage);
+    if results.iter().any(|r| r.usage_unverifiable) {
+        warnings.push(
+            "[coverage] offline mode has no live observer — unused packages are marked \
+             “无法判断”, not removal candidates"
+                .into(),
+        );
+    }
     // 离线重估同样扫残骸：残骸是文件系统事实，不依赖事件信号
     let orphan_shims = inventory::npm_orphan_shims();
     if !orphan_shims.is_empty() {
@@ -357,6 +619,7 @@ pub fn report_from_store(db_path: &Path, config: &AuditConfig) -> Result<AuditRe
         // 离线模式不做环境探测（无采集发生，展示上次审计的包集即可）
         detected_envs: Vec::new(),
         orphan_shims,
+        coverage,
     })
 }
 
@@ -462,6 +725,25 @@ fn fill_installed_at(packages: &mut [model::Package]) {
     }
 }
 
+/// 给 unused 打「证据不可观测」标记：
+/// - 有命令入口的包（可执行文件）：需要 ETW 进程通道覆盖整个窗口；
+/// - 纯库（没有命令入口）：需要 import 钩子覆盖整个窗口。
+///
+/// 覆盖不足时，`usage_unverifiable` 为真，actions/GUI 都不会把它当可删候选。
+fn mark_unverifiable(results: &mut [VerdictResult], coverage: &coverage::CoverageLedger) {
+    let process_ok = coverage.sufficient(coverage::Channel::Process);
+    let import_ok = coverage.sufficient(coverage::Channel::Import);
+    for r in results {
+        if r.verdict != model::Verdict::Unused {
+            continue;
+        }
+        let needs_import = r.package.binaries.is_empty();
+        if (needs_import && !import_ok) || (!needs_import && !process_ok) {
+            r.usage_unverifiable = true;
+        }
+    }
+}
+
 /// 漂移富化：连续 `DRIFT_MIN_SNAPSHOTS` 个历史快照均判 unused 的包，
 /// 在证据链追加漂移证据。判定档位不变（unused 仍是 unused），但把
 /// 「本月恰好没跑」与「长期没人用」区分开——后者清理置信度显著更高。
@@ -497,6 +779,64 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use model::{Manager, Package, SignalSource, Verdict};
+
+    #[test]
+    fn compact_events_merges_same_day_and_keeps_max_time() {
+        let day = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
+        let mut a = model::UsageEvent::new("fitz", day, SignalSource::Import);
+        a.count = 2;
+        let mut b = model::UsageEvent::new(
+            "FITZ",
+            day + chrono::Duration::hours(3),
+            SignalSource::Import,
+        );
+        b.count = 3;
+        let c = model::UsageEvent::new(
+            "fitz",
+            day + chrono::Duration::days(1),
+            SignalSource::Import,
+        );
+        let expected = b.timestamp;
+        let out = compact_events(&[a, b, c]);
+        assert_eq!(out.len(), 2);
+        let merged = out.iter().find(|e| e.timestamp == expected).unwrap();
+        assert_eq!(merged.count, 5);
+        assert_eq!(merged.binary.to_ascii_lowercase(), "fitz");
+    }
+
+    #[test]
+    fn compact_events_keeps_distinct_sessions_and_sids() {
+        let day = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
+        let mut a = model::UsageEvent::new("python", day, SignalSource::Etw);
+        a.session_id = Some(1);
+        a.user_sid = Some("S-1-5-21-a".into());
+        let mut b = model::UsageEvent::new("python", day, SignalSource::Etw);
+        b.session_id = Some(2);
+        b.user_sid = Some("S-1-5-21-b".into());
+        let c = model::UsageEvent::new("python", day, SignalSource::Etw);
+        let out = compact_events(&[a, b, c]);
+        // 三个会话/身份不能合并成一行；否则第一个 SID 会盖掉另外两个
+        assert_eq!(out.len(), 3);
+        assert!(out
+            .iter()
+            .any(|e| e.user_sid.as_deref() == Some("S-1-5-21-a")));
+        assert!(out
+            .iter()
+            .any(|e| e.user_sid.as_deref() == Some("S-1-5-21-b")));
+        assert!(out.iter().any(|e| e.user_sid.is_none()));
+    }
+
+    #[test]
+    fn self_tool_events_are_recognized() {
+        let mut e = model::UsageEvent::new("uv", Utc::now(), SignalSource::Etw);
+        e.parent = Some("orphan-audit-fixed.exe".into());
+        assert!(is_self_tool_event(&e));
+        let mut user = model::UsageEvent::new("uv", Utc::now(), SignalSource::Etw);
+        user.parent = Some("powershell.exe".into());
+        assert!(!is_self_tool_event(&user));
+        let self_bin = model::UsageEvent::new("orphan-audit", Utc::now(), SignalSource::Etw);
+        assert!(is_self_tool_event(&self_bin));
+    }
 
     #[test]
     fn atime_candidates_per_manager() {
@@ -627,6 +967,7 @@ mod tests {
             last_exec_days_ago: None,
             in_shell_config: false,
             newly_installed: false,
+            usage_unverifiable: false,
             evidence: vec![],
         };
         // 历史：06 active，07/08 unused —— 截至 2026-09 连续 streak=2，不触发
@@ -696,6 +1037,74 @@ mod tests {
         store.replace_inventory(&[p], &[]).unwrap();
         let back = store.packages().unwrap();
         assert_eq!(back[0].installed_at, Some(when));
+    }
+
+    #[test]
+    fn dependency_edges_survive_store_roundtrip() {
+        let store = store::Store::in_memory().unwrap();
+        let mut p = Package::new("numpy", Manager::Pip);
+        p.requires = vec!["python-dateutil".into()];
+        p.required_by = vec!["torch".into(), "purelib".into()];
+        p.is_dependency = true;
+        store.replace_inventory(&[p], &[]).unwrap();
+        let back = store.packages().unwrap();
+        assert_eq!(back[0].requires, vec!["python-dateutil"]);
+        assert_eq!(back[0].required_by, vec!["torch", "purelib"]);
+        assert!(back[0].is_dependency);
+    }
+
+    #[test]
+    fn usage_event_v2_fields_survive_store_roundtrip() {
+        let store = store::Store::in_memory().unwrap();
+        let mut ev = UsageEvent::new("uv", Utc::now(), SignalSource::Etw);
+        ev.parent = Some("pwsh.exe".into());
+        ev.pid = Some(4242);
+        ev.ppid = Some(100);
+        ev.image_path = Some(r"C:\Tools\uv.exe".into());
+        ev.parent_image = Some(r"C:\Program Files\PowerShell\7\pwsh.exe".into());
+        ev.session_id = Some(1);
+        ev.user_sid = Some("S-1-5-21-1".into());
+        store
+            .replace_inventory(&[], &[store::UsageEventRow::from(&ev)])
+            .unwrap();
+        let back = store.events().unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].pid, Some(4242));
+        assert_eq!(back[0].ppid, Some(100));
+        assert_eq!(back[0].image_path, ev.image_path);
+        assert_eq!(back[0].parent_image, ev.parent_image);
+        assert_eq!(back[0].session_id, Some(1));
+        assert_eq!(back[0].user_sid.as_deref(), Some("S-1-5-21-1"));
+    }
+
+    #[test]
+    fn json_v2_candidate_requires_unused_observable_and_removable() {
+        let vr = |verdict, unverifiable| {
+            let mut p = Package::new("tool", Manager::Cargo);
+            p.binaries = vec!["tool".into()];
+            VerdictResult {
+                package: p,
+                verdict,
+                interactive_hits: 0,
+                last_exec_days_ago: None,
+                in_shell_config: false,
+                newly_installed: false,
+                usage_unverifiable: unverifiable,
+                evidence: vec![],
+            }
+        };
+        assert!(AuditReport::json_removal_candidate(&vr(
+            model::Verdict::Unused,
+            false
+        )));
+        assert!(!AuditReport::json_removal_candidate(&vr(
+            model::Verdict::Active,
+            false
+        )));
+        assert!(!AuditReport::json_removal_candidate(&vr(
+            model::Verdict::Unused,
+            true
+        )));
     }
 
     #[test]

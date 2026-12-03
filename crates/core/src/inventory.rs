@@ -314,7 +314,35 @@ pub fn collect_npm() -> Result<Vec<Package>> {
         // npm_global_prefixes 只返回带 node_modules 的目录，无需再判存在
         packages.extend(npm_packages_under(&prefix.join("node_modules")));
     }
+    mark_npm_dependencies(&mut packages);
     Ok(packages)
+}
+
+/// npm 全局包之间的依赖边。只连**本机全局清单里真实存在**的包：
+/// package.json 的 dependencies 可能指向嵌套在包内 node_modules 的依赖，
+/// 那些不是全局安装的包，不能凭空出现在 required_by 里。
+fn mark_npm_dependencies(packages: &mut [Package]) {
+    let installed: std::collections::HashMap<String, usize> = packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.name.to_ascii_lowercase(), i))
+        .collect();
+    for i in 0..packages.len() {
+        let owner = packages[i].name.clone();
+        let requires = packages[i].requires.clone();
+        for r in requires {
+            if let Some(&j) = installed.get(&r.to_ascii_lowercase()) {
+                if j != i {
+                    packages[j].required_by.push(owner.clone());
+                }
+            }
+        }
+    }
+    for p in packages.iter_mut() {
+        p.required_by.sort();
+        p.required_by.dedup();
+        p.is_dependency = !p.required_by.is_empty();
+    }
 }
 
 /// 枚举 node_modules 目录（普通包 + @scope/<pkg>；跳过 .bin 等点开头条目——
@@ -381,6 +409,15 @@ fn npm_pkg_from_dir(dir: &Path) -> Option<Package> {
         .map(str::to_string);
     // 精确映射：bin 字段（string 形态的可执行名是包名，见 npm_bin_names）
     p.binaries = npm_bin_names(&dir.join("package.json"), &name);
+    // 依赖边：dependencies / optionalDependencies / peerDependencies 的键。
+    // 反向边在 collect_npm 里按「本机全局清单真实存在」过滤，不凭空造节点。
+    for key in ["dependencies", "optionalDependencies", "peerDependencies"] {
+        if let Some(deps) = v.get(key).and_then(|x| x.as_object()) {
+            p.requires.extend(deps.keys().cloned());
+        }
+    }
+    p.requires.sort();
+    p.requires.dedup();
     p.install_path = Some(dir.to_path_buf());
     p.confidence = if p.binaries.is_empty() {
         // 没有 bin 字段的全局包通常是纯库，不提供 CLI -> 不纳入路线 B 的匹配
@@ -527,9 +564,46 @@ pub fn npm_orphan_shims_in(prefix: &Path) -> Vec<crate::model::OrphanShim> {
 /// 并剔除每个环境自带的引导设施（pip/setuptools/wheel——它们不是用户装的工具，
 /// 多环境下逐个列出只会产生 ×N 的噪音行）。
 pub fn collect_pip() -> Result<Vec<Package>> {
+    let interpreters = python_interpreters();
+    let timing = std::env::var_os("ORPHAN_AUDIT_TIMING").is_some();
+    let mut outcomes: Vec<(usize, std::time::Duration, Result<Vec<Package>>)> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (idx, py) in interpreters.into_iter().enumerate() {
+            handles.push((
+                idx,
+                scope.spawn(move || {
+                    let started = std::time::Instant::now();
+                    let result = pip_packages_for(&py);
+                    (started.elapsed(), result, py)
+                }),
+            ));
+        }
+        for (idx, handle) in handles {
+            match handle.join() {
+                Ok((elapsed, result, path)) => {
+                    if timing {
+                        eprintln!(
+                            "[timing] pip {} ({:?}): {elapsed:?}",
+                            path.display(),
+                            result.as_ref().map(|p| p.len())
+                        );
+                    }
+                    outcomes.push((idx, elapsed, result));
+                }
+                Err(_) => outcomes.push((
+                    idx,
+                    std::time::Duration::ZERO,
+                    Err(anyhow::anyhow!("pip interpreter probe thread panicked")),
+                )),
+            }
+        }
+    });
+    // 固定按解释器枚举顺序合并，避免并行调度改变同名包的来源顺序。
+    outcomes.sort_by_key(|(idx, _, _)| *idx);
     let mut packages = Vec::new();
-    for py in python_interpreters() {
-        if let Ok(mut ps) = pip_packages_for(&py) {
+    for (_, _, result) in outcomes {
+        if let Ok(mut ps) = result {
             packages.append(&mut ps);
         }
     }
@@ -544,7 +618,8 @@ fn is_pip_infra(name: &str) -> bool {
     )
 }
 
-/// 用指定解释器枚举其 site-packages 里带 console_scripts 入口的包。
+/// 用指定解释器枚举其 site-packages 里的发行包：输出**全部**发行包（含无入口的
+/// 纯库）及其 `Requires-Dist` 基础依赖——依赖图的节点和边都在这里。
 /// 失败（解释器损坏/输出不可解析）静默跳过该环境——多环境下单个坏环境
 /// 不应让整个采集失败。
 fn pip_packages_for(interpreter: &Path) -> Result<Vec<Package>> {
@@ -552,28 +627,150 @@ fn pip_packages_for(interpreter: &Path) -> Result<Vec<Package>> {
 import json, sys
 try:
     from importlib.metadata import distributions
-except Exception as e:
+except Exception:
     print(json.dumps([])); sys.exit(0)
 out=[]
 for d in distributions():
     name = d.metadata.get("Name")
-    eps=[]
+    if not name:
+        continue
     try:
         eps=[f"{ep.name}" for ep in d.entry_points if ep.group=="console_scripts"]
     except Exception:
-        pass
-    if eps and name:
-        out.append({"name":name,"version":d.version,"binaries":eps,
-                    "location":str(d.locate_file(""))})
+        eps=[]
+    reqs=[]
+    for r in (d.metadata.get_all("Requires-Dist") or []):
+        # 跳过 extra 依赖（`; extra == "..."`）：它们不是基础依赖
+        if "extra ==" in r:
+            continue
+        # 截断版本约束 / extra 标记 / 环境标记，只留包名
+        t = r.split(";")[0]
+        for ch in ("[", "<", ">", "=", "!", "~", " ", "("):
+            t = t.split(ch)[0]
+        t = t.strip().replace("_", "-").replace(".", "-").lower()
+        if t:
+            reqs.append(t)
+    out.append({"name":name,"version":d.version,"binaries":eps,
+                "location":str(d.locate_file("")),"requires":reqs})
 print(json.dumps(out))
 "#;
     let mut cmd = Command::new(interpreter);
     cmd.args(["-c", SCRIPT]);
     let out = run_command(cmd)?;
-    Ok(parse_pip_entrypoints(&out)?
+    Ok(mark_pip_dependencies(parse_pip_dists(&out)?))
+}
+
+/// pip 发行包名归一化（PEP 503：`-` / `_` / `.` 等价，大小写不敏感）。
+pub fn normalize_dist_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '-' | '_' | '.' => '-',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// 一个 python 发行包的探测结果（pip 采集内部形态：依赖图需要 requires）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipDist {
+    pub package: Package,
+    /// Requires-Dist 里的基础依赖名（已归一化、已剔除 extra 依赖）。
+    pub requires: Vec<String>,
+}
+
+/// 解析 python 探测脚本的 JSON（全量发行包；字段缺失按空处理）。
+pub fn parse_pip_dists(out: &str) -> Result<Vec<PipDist>> {
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(out.trim()).with_context(|| "parsing python distribution json")?;
+    let mut dists = Vec::new();
+    for r in rows {
+        let Some(name) = r.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut p = Package::new(name, Manager::Pip);
+        p.version = r
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        p.binaries = r
+            .get("binaries")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        p.install_path = r
+            .get("location")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from);
+        p.confidence = Confidence::Inferred;
+        let requires = r
+            .get("requires")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        dists.push(PipDist {
+            package: p,
+            requires,
+        });
+    }
+    Ok(dists)
+}
+
+/// 依赖标记：被**本环境已安装**的其它发行包 Requires-Dist 引用的包标为
+/// is_dependency（依赖包永不进入清理候选）。这是 pip 侧此前缺失的一环——
+/// 实测本机 71 个 CLI 包里 49 个是别的包的依赖（numpy 被 36 个包依赖、
+/// httpx 被 5 个依赖），全被当成可删候选。
+///
+/// 阶段 1 起返回**全部**发行包（含无入口的纯库）：库不是「不属于审计范畴」，
+/// 而是以前看不见。依赖标记保留，但不再在这里丢弃；处置层（actions/GUI）
+/// 负责把依赖挡在可删候选外。
+pub fn mark_pip_dependencies(mut dists: Vec<PipDist>) -> Vec<Package> {
+    let installed: std::collections::HashMap<String, usize> = dists
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (normalize_dist_name(&d.package.name), i))
+        .collect();
+    // 先保留正向边（requires），再一次性反推反向边（required_by）：
+    // 判定层要回答的「删了它会影响谁」靠的就是反向边。
+    for i in 0..dists.len() {
+        // Requires-Dist 可能重复（同一发行包的不同 extra 会各写一次），
+        // 去重后正向边才是「它需要哪些包」而不是「元数据写了几行」。
+        let mut requires = dists[i].requires.clone();
+        requires.sort();
+        requires.dedup();
+        let owner = dists[i].package.name.clone();
+        dists[i].package.requires = requires.clone();
+        let own = normalize_dist_name(&dists[i].package.name);
+        for r in requires {
+            if r == own {
+                continue;
+            }
+            if let Some(&j) = installed.get(&r) {
+                if j != i {
+                    dists[j].package.required_by.push(owner.clone());
+                }
+            }
+        }
+    }
+    for d in &mut dists {
+        d.package.required_by.sort();
+        d.package.required_by.dedup();
+        d.package.is_dependency = !d.package.required_by.is_empty();
+    }
+    dists
         .into_iter()
-        .filter(|p| !is_pip_infra(&p.name))
-        .collect())
+        .filter(|d| !is_pip_infra(&d.package.name))
+        .map(|d| d.package)
+        .collect()
 }
 
 /// 枚举本机**全部** python 环境（多环境检测，返回解释器 exe 路径，去重）：
@@ -699,37 +896,12 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// 解析 python entry_points 探测脚本的 JSON 输出（纯函数，便于单测）。
+/// 兼容旧形状（无 requires 字段，按空处理）。
 pub fn parse_pip_entrypoints(out: &str) -> Result<Vec<Package>> {
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_str(out.trim()).with_context(|| "parsing python entry points json")?;
-    let mut packages = Vec::new();
-    for r in rows {
-        let Some(name) = r.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let mut p = Package::new(name, Manager::Pip);
-        p.version = r
-            .get("version")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        p.binaries = r
-            .get("binaries")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str())
-                    .map(|s| s.to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
-        p.install_path = r
-            .get("location")
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from);
-        p.confidence = Confidence::Inferred;
-        packages.push(p);
-    }
-    Ok(packages)
+    Ok(parse_pip_dists(out)?
+        .into_iter()
+        .map(|d| d.package)
+        .collect())
 }
 
 /// `uv tool list` 输出解析（纯函数，便于单测）：
@@ -781,7 +953,33 @@ pub fn collect_uv() -> Result<Vec<Package>> {
     let mut cmd = command_for("uv");
     cmd.args(["tool", "list"]);
     let out = run_command(cmd)?;
-    Ok(parse_uv_list(&out))
+    let mut packages = parse_uv_list(&out);
+    // `uv tool list` 只在可编辑安装时打印 "(path)"；常规安装的 venv 目录按
+    // UV_TOOL_DIR（默认 %APPDATA%\uv\tools）\<包名> 推导。install_path 缺失会让
+    // atime 探测失效（实测 headroom-ai 的 install_path 为空）。
+    if packages.iter().any(|p| p.install_path.is_none()) {
+        if let Some(root) = uv_tool_dir() {
+            for p in &mut packages {
+                if p.install_path.is_none() {
+                    let cand = root.join(&p.name);
+                    if cand.is_dir() {
+                        p.install_path = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    Ok(packages)
+}
+
+/// uv 工具 venv 根目录：`UV_TOOL_DIR` > `%APPDATA%\uv\tools`（uv 默认）。
+fn uv_tool_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("UV_TOOL_DIR") {
+        if !d.is_empty() {
+            return Some(PathBuf::from(d));
+        }
+    }
+    dirs::data_dir().map(|d| d.join("uv").join("tools"))
 }
 
 /// `pipx list --json` 输出解析（纯函数，便于单测）。
@@ -873,49 +1071,135 @@ fn group_winget_portable(
     links: &[(String, Option<PathBuf>)],
     packages_root: &Path,
 ) -> Vec<Package> {
-    // BTreeMap 让输出按包 ID 有序、bin 排序——与 collect_all 的排序语义一致
-    let mut bins_by_pkg: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    // BTreeMap 让输出按包 ID 有序、bin 排序——与 collect_all 的排序语义一致。
+    // key = Packages 下的真实目录名（install_path 必须是它，不能是清洗后的 ID）
+    let mut bins_by_dir: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for (link, target) in links {
         let Some(target) = target else { continue };
         let Ok(rel) = target.strip_prefix(packages_root) else {
             continue;
         };
-        let Some(pkg_id) = rel.components().next() else {
+        let Some(dir) = rel.components().next() else {
             continue;
         };
-        bins_by_pkg
-            .entry(pkg_id.as_os_str().to_string_lossy().into_owned())
+        bins_by_dir
+            .entry(dir.as_os_str().to_string_lossy().into_owned())
             .or_default()
             .push(strip_exe(link).to_string());
     }
-    bins_by_pkg
+    bins_by_dir
         .into_iter()
-        .map(|(pkg_id, mut binaries)| {
+        .map(|(dir, mut binaries)| {
             binaries.sort();
-            let mut p = Package::new(pkg_id.clone(), Manager::Winget);
+            let id = winget_id_from_package_dir(&dir);
+            let mut p = Package::new(id, Manager::Winget);
             p.binaries = binaries;
-            p.install_path = Some(packages_root.join(pkg_id));
+            p.install_path = Some(packages_root.join(dir));
             p.confidence = Confidence::Exact;
             p
         })
         .collect()
 }
 
-/// 汇总全部可用的采集器。单个采集器失败不影响其余（降级为警告）。
+/// WinGet 便携包的目录名 → **包 ID**。
+///
+/// 实测（2026-11-23，本机）：`WinGet\Packages` 下的目录名是
+/// `<包ID>_<源名>_<源哈希>`（`astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe`），
+/// 而 `winget list` 报的 ID 是 `astral-sh.uv`。直接把目录名当包名/ID 会让
+/// `winget uninstall --id ...` 必然失败（卸载命令对不上任何已装包）。
+/// 规则：去掉最后两段 `_` 分隔的源信息；目录名不含该结构（无 `_`）时原样返回。
+pub fn winget_id_from_package_dir(dir: &str) -> String {
+    let parts: Vec<&str> = dir.split('_').collect();
+    if parts.len() >= 3 && parts[parts.len() - 2].contains("Winget.Source") {
+        return parts[..parts.len() - 2].join("_");
+    }
+    if parts.len() >= 3 && parts[parts.len() - 1].len() >= 8 {
+        // 其它源同理：<id>_<source>_<hash>，hash 段是随机十六进制
+        return parts[..parts.len() - 2].join("_");
+    }
+    dir.to_string()
+}
+
+/// 汇总全部可用的采集器。
 pub fn collect_all() -> (Vec<Package>, Vec<String>) {
+    collect_collectors(collector_table().to_vec())
+}
+
+/// 只跑指定管理器的采集器（CLI `--manager` 的前置过滤）。
+/// 空切片 = 全部；没有对应采集器的管理器（go/brew/scoop）返回显式警告，
+/// 不再让调用方误以为“已经扫过”。
+pub fn collect_selected(selected: &[Manager]) -> (Vec<Package>, Vec<String>) {
+    let all = collector_table();
+    if selected.is_empty() {
+        return collect_collectors(all.to_vec());
+    }
+    let mut warnings = Vec::new();
+    let chosen: Vec<CollectorEntry> = all
+        .into_iter()
+        .filter(|(_, manager, _)| selected.contains(manager))
+        .collect();
+    for manager in selected {
+        if !collector_table()
+            .iter()
+            .any(|(_, available, _)| available == manager)
+        {
+            warnings.push(format!(
+                "[{}] no inventory collector is implemented for this manager",
+                manager.as_str()
+            ));
+        }
+    }
+    let (packages, mut collector_warnings) = collect_collectors(chosen);
+    warnings.append(&mut collector_warnings);
+    (packages, warnings)
+}
+
+type Collector = fn() -> Result<Vec<Package>>;
+type CollectorEntry = (&'static str, Manager, Collector);
+
+fn collector_table() -> [CollectorEntry; 6] {
+    [
+        ("cargo", Manager::Cargo, collect_cargo),
+        ("npm", Manager::Npm, collect_npm),
+        ("pip", Manager::Pip, collect_pip),
+        ("uv", Manager::Uv, collect_uv),
+        ("pipx", Manager::Pipx, collect_pipx),
+        ("winget", Manager::Winget, collect_winget),
+    ]
+}
+
+/// 并行执行独立采集器。每个采集器只读本机状态，互不依赖；按固定顺序 join，
+/// 保证包排序与警告顺序与串行版本一致。单个采集器 panic 降级为警告，
+/// 不让一个坏采集器拖垮整次审计。
+fn collect_collectors(collectors: Vec<CollectorEntry>) -> (Vec<Package>, Vec<String>) {
     let mut packages = Vec::new();
     let mut warnings = Vec::new();
-    type Collector = fn() -> Result<Vec<Package>>;
-    let collectors: Vec<(&str, Collector)> = vec![
-        ("cargo", collect_cargo),
-        ("npm", collect_npm),
-        ("pip", collect_pip),
-        ("uv", collect_uv),
-        ("pipx", collect_pipx),
-        ("winget", collect_winget),
-    ];
-    for (name, f) in collectors {
-        match f() {
+    let timing = std::env::var_os("ORPHAN_AUDIT_TIMING").is_some();
+    let mut outcomes: Vec<(&'static str, std::time::Duration, Result<Vec<Package>>)> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (name, _, collector) in collectors {
+            handles.push((
+                name,
+                scope.spawn(move || {
+                    let started = std::time::Instant::now();
+                    let result = collector();
+                    (started.elapsed(), result)
+                }),
+            ));
+        }
+        for (name, handle) in handles {
+            match handle.join() {
+                Ok((elapsed, result)) => outcomes.push((name, elapsed, result)),
+                Err(_) => warnings.push(format!("[{name}] collector thread panicked")),
+            }
+        }
+    });
+    for (name, elapsed, result) in outcomes {
+        if timing {
+            eprintln!("[timing] inventory {name}: {elapsed:?}");
+        }
+        match result {
             Ok(mut ps) => packages.append(&mut ps),
             Err(e) => warnings.push(format!("[{name}] collector failed: {e:#}")),
         }
@@ -1084,6 +1368,22 @@ mod tests {
         assert_eq!(lib.confidence, Confidence::None);
         assert_eq!(lib.version.as_deref(), Some("1.0.0"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn npm_reverse_edges_only_for_installed_globals() {
+        let mut a = Package::new("tool-a", Manager::Npm);
+        a.requires = vec!["tool-b".into(), "not-installed".into()];
+        let mut b = Package::new("tool-b", Manager::Npm);
+        b.binaries = vec!["tool-b".into()];
+        let mut ps = vec![a, b];
+        mark_npm_dependencies(&mut ps);
+        assert_eq!(ps[1].required_by, vec!["tool-a"]);
+        assert!(ps[1].is_dependency);
+        assert!(ps[0].required_by.is_empty());
+        assert!(!ps[0].is_dependency);
+        // 不存在的依赖不生成节点/反向边
+        assert_eq!(ps[0].requires.len(), 2); // 正向边保留元数据，反向边只连真实包
     }
 
     #[test]
@@ -1303,5 +1603,83 @@ mod tests {
             ps[0].install_path,
             Some(PathBuf::from("C:\\py\\Lib\\site-packages"))
         );
+    }
+
+    #[test]
+    fn pip_dependency_marking_covers_shared_site_packages() {
+        // 实测形态：numpy 被 torch 依赖、httpx 被 huggingface_hub 依赖；
+        // 纯库（无 console_scripts）不参与审计，但它的依赖边必须被计入
+        let out = r#"[
+          {"name":"numpy","version":"2.1","binaries":["f2py","numpy-config"],"location":"C:\\py\\Lib\\site-packages","requires":["python-dateutil"]},
+          {"name":"torch","version":"2.6","binaries":["torchrun"],"location":"C:\\py\\Lib\\site-packages","requires":["numpy","sympy"]},
+          {"name":"sympy","version":"1.13","binaries":["isympy"],"location":"C:\\py\\Lib\\site-packages","requires":["mpmath"]},
+          {"name":"httpx","version":"0.27","binaries":["httpx"],"location":"C:\\py\\Lib\\site-packages","requires":[]},
+          {"name":"datasets","version":"3.1","binaries":["datasets-cli"],"location":"C:\\py\\Lib\\site-packages","requires":["httpx"]},
+          {"name":"purelib","version":"0.1","binaries":[],"location":"C:\\py\\Lib\\site-packages","requires":["numpy"]},
+          {"name":"pip","version":"24","binaries":["pip"],"location":"C:\\py\\Lib\\site-packages","requires":[]},
+          {"name":"standalone","version":"1.0","binaries":["standalone"],"location":"C:\\py\\Lib\\site-packages","requires":["missing-pkg"]}
+        ]"#;
+        let ps = mark_pip_dependencies(parse_pip_dists(out).unwrap());
+        // 阶段 1：纯库也保留（可见），只剔除引导设施 pip；8 - 1 = 7
+        assert_eq!(ps.len(), 7);
+        let find = |n: &str| ps.iter().find(|p| p.name == n).unwrap();
+        assert!(find("numpy").is_dependency, "被 torch / purelib 依赖");
+        assert!(find("sympy").is_dependency, "被 torch 依赖");
+        assert!(find("httpx").is_dependency, "被 datasets 依赖");
+        assert!(!find("torch").is_dependency, "没人依赖 torch");
+        assert!(!find("purelib").is_dependency, "纯库自身没被依赖");
+        assert!(find("numpy").required_by.contains(&"torch".into()));
+        assert!(find("numpy").required_by.contains(&"purelib".into()));
+        assert!(find("torch").requires.contains(&"numpy".into()));
+        assert!(
+            find("datasets").required_by.is_empty(),
+            "datasets 是直接装的，没人依赖它"
+        );
+        assert!(
+            !find("standalone").is_dependency,
+            "依赖未安装的包不算反向边"
+        );
+    }
+
+    #[test]
+    fn winget_package_dir_maps_to_real_package_id() {
+        // 实测：Packages 目录名 `<id>_<source>_<hash>`，winget list 的 ID 是 astral-sh.uv
+        assert_eq!(
+            winget_id_from_package_dir("astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe"),
+            "astral-sh.uv"
+        );
+        // 无源后缀的目录名原样保留
+        assert_eq!(
+            winget_id_from_package_dir("BurntSushi.ripgrep.MSVC"),
+            "BurntSushi.ripgrep.MSVC"
+        );
+        // 无后缀但含下划线的 ID（少见）：两段不触发清洗
+        assert_eq!(winget_id_from_package_dir("Some_Tool"), "Some_Tool");
+    }
+
+    #[test]
+    fn winget_group_uses_clean_id_but_keeps_install_path() {
+        let root = PathBuf::from(r"C:\W\Packages");
+        let links = vec![
+            (
+                "uv.exe".to_string(),
+                Some(
+                    root.join("astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe")
+                        .join("uv.exe"),
+                ),
+            ),
+            (
+                "broken.exe".to_string(),
+                Some(PathBuf::from(r"C:\Other\x.exe")),
+            ),
+        ];
+        let ps = group_winget_portable(&links, &root);
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].name, "astral-sh.uv");
+        assert_eq!(
+            ps[0].install_path,
+            Some(root.join("astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe"))
+        );
+        assert_eq!(ps[0].binaries, vec!["uv"]);
     }
 }

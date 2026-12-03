@@ -23,11 +23,21 @@
 //! core 实现，不各写一份。
 //!
 //! 数据来自 core 的 audit()；GUI 只负责展示与交互，不重算判定。
+//!
+//! Release 构建为 GUI 子系统（debug 保持控制台，`cargo run` 便于看日志）；
+//! 这同时消除启动时附带的黑色 console 窗口。
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod capture_host;
+mod tray;
 mod view;
 
 use std::collections::HashSet;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use gpui::{
@@ -43,8 +53,11 @@ use orphan_audit_core::model::{
 use orphan_audit_core::store::DriftDiff;
 use view::{
     build_rows, env_chips, manager_counts, path_display, row_by_index, source_cn, verdict_cn,
-    warning_cn, EnvChip, EvidenceLine, Row, SortDir, SortKey, Summary,
+    warning_cn, EnvChip, EvidenceLine, Row, RowFilter, SortDir, SortKey, Summary, ViewCounts,
 };
+
+/// 托盘「退出」与窗口关闭回调共用：置位后 on_window_should_close 放行。
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// 应用状态：所有可变数据集中在 root view 中。
 struct AppState {
@@ -58,6 +71,12 @@ struct AppState {
     /// 管理器筛选：Some(m) 只显示该管理器（标签行点击），None 显示全部。
     /// 与档位筛选可叠加
     manager_filter: Option<Manager>,
+    /// 表格视图筛选：全部 / 根包 / 可删 / 未知。默认根包，
+    /// 避免 369 个包里 283 个被依赖、279 个纯库把顶层工具淹没。
+    /// 只影响视图，不改审计结果与可删资格。
+    row_filter: RowFilter,
+    /// 四个视图档位在当前判定/管理器筛选下的行数（工具条按钮上显示）。
+    view_counts: ViewCounts,
     sort_key: SortKey,
     sort_dir: SortDir,
     /// 状态行：只在有话要说时出现（审计中 / 失败）；成功后保持安静
@@ -68,6 +87,14 @@ struct AppState {
     loading: bool,
     /// ETW 追踪是否可用（警告横幅据此内嵌采集器开启指引）
     etw_on: bool,
+    /// GUI 设置（ETW 自启 / atime 默认开；落盘到数据目录）
+    settings: capture_host::GuiSettings,
+    /// 采集端是否处于运行态（托盘「暂停监控」与标题栏徽标据此）
+    capture_on: bool,
+    /// 采集端状态文案（启动失败/UAC 取消时可见）
+    capture_status: capture_host::CaptureStatus,
+    /// 托盘事件接收端（AppState 创建后由 start_tray_listener 取走）
+    tray_rx: Option<Receiver<tray::TrayCommand>>,
     /// 观察窗口（天）：切换后按该窗口重新审计，与 CLI --since 对齐
     since_days: u32,
     /// 会话级忽略列表（对应 CLI --ignore）：证据面板「忽略此包」追加，
@@ -127,7 +154,11 @@ enum RightPanel {
 
 impl AppState {
     /// 初始加载态：窗口立即可见，审计在后台线程进行（冷启动不阻塞 UI）。
-    fn loading() -> Self {
+    fn loading(
+        settings: capture_host::GuiSettings,
+        capture_status: capture_host::CaptureStatus,
+        tray_rx: Option<Receiver<tray::TrayCommand>>,
+    ) -> Self {
         Self {
             results: Vec::new(),
             summary: Summary::default(),
@@ -135,12 +166,18 @@ impl AppState {
             selected: None,
             verdict_filter: None,
             manager_filter: None,
+            row_filter: RowFilter::default(),
+            view_counts: ViewCounts::default(),
             sort_key: SortKey::Verdict,
             sort_dir: SortDir::Asc,
             status_line: "".into(),
             warnings: Vec::new(),
             loading: true,
             etw_on: false,
+            settings,
+            capture_on: capture_status.is_on(),
+            capture_status,
+            tray_rx,
             since_days: 30,
             ignored: Vec::new(),
             detected_envs: Vec::new(),
@@ -187,6 +224,8 @@ impl AppState {
                     self.sort_dir,
                     inventory::npm_default_prefix().as_deref(),
                 );
+                self.view_counts = ViewCounts::from_rows(&self.rows);
+                self.apply_row_filter();
                 // 勾选集存的是 results 索引：清单已更新，旧索引指向别的包，
                 // 必须整体失效（确认态同步复位——确认的必须是当前所见）
                 self.removal_selected.clear();
@@ -248,6 +287,24 @@ impl AppState {
         }
     }
 
+    /// 按当前视图档位过滤行（默认根包）：只影响显示，不改变判定与勾选语义。
+    fn apply_row_filter(&mut self) {
+        self.rows.retain(|r| self.row_filter.matches(r));
+    }
+
+    fn set_row_filter(&mut self, filter: RowFilter, cx: &mut Context<Self>) {
+        if self.row_filter == filter {
+            return;
+        }
+        self.row_filter = filter;
+        self.selected = None;
+        // 勾选集存的是 results 索引，切换可见集后旧索引可能指向不可见行
+        self.removal_selected.clear();
+        self.removal_confirm = false;
+        self.rebuild();
+        cx.notify();
+    }
+
     fn rebuild(&mut self) {
         self.summary = Summary::from_results(&self.results);
         self.rows = build_rows(
@@ -258,6 +315,8 @@ impl AppState {
             self.sort_dir,
             inventory::npm_default_prefix().as_deref(),
         );
+        self.view_counts = ViewCounts::from_rows(&self.rows);
+        self.apply_row_filter();
         // 保留选中：只要该包仍在当前视图内（未被筛选丢弃）就不清空。
         // selected 是 results 索引，与排序后的行位置无关，按 index 查找判断。
         if let Some(sel) = self.selected {
@@ -297,6 +356,78 @@ impl AppState {
             });
         })
         .detach();
+    }
+
+    /// 托盘事件轮询：GPUI 没有托盘 API，tray 线程用 channel 投递，这里每 250ms
+    /// 取一次；同时每 2 秒刷新采集端存活状态（UAC 取消/采集器崩溃能及时显示）。
+    fn start_tray_listener(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.tray_rx.take() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let mut last_check = std::time::Instant::now();
+            loop {
+                while let Ok(cmd) = rx.try_recv() {
+                    let _ = this.update(cx, |state, cx| state.handle_tray(cmd, cx));
+                }
+                if last_check.elapsed() >= Duration::from_secs(2) {
+                    last_check = std::time::Instant::now();
+                    let status = capture_host::status();
+                    let _ = this.update(cx, |state, cx| {
+                        if state.capture_status != status {
+                            state.capture_status = status;
+                            state.capture_on = status.is_on();
+                            if status == capture_host::CaptureStatus::Failed {
+                                state.status_line =
+                                    "ETW 采集未启动：需要管理员权限（UAC 取消或启动失败）".into();
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn handle_tray(&mut self, cmd: tray::TrayCommand, cx: &mut Context<Self>) {
+        match cmd {
+            tray::TrayCommand::Show => {
+                capture_host::show_main_window();
+                self.status_line = "".into();
+            }
+            tray::TrayCommand::ToggleCapture => self.toggle_capture(cx),
+            tray::TrayCommand::Quit => {
+                capture_host::stop();
+                QUIT_REQUESTED.store(true, Ordering::Release);
+                cx.quit();
+            }
+        }
+    }
+
+    fn toggle_capture(&mut self, cx: &mut Context<Self>) {
+        if self.capture_on {
+            capture_host::stop();
+            self.capture_on = false;
+            self.capture_status = capture_host::CaptureStatus::Stopped;
+            self.settings.capture_enabled = false;
+            self.settings.save();
+            self.status_line = "ETW 监控已暂停（托盘菜单可恢复）".into();
+        } else {
+            let status = capture_host::start(self.settings.atime_enabled);
+            self.capture_status = status;
+            self.capture_on = status.is_on();
+            self.settings.capture_enabled = self.capture_on;
+            self.settings.save();
+            self.status_line = match status {
+                capture_host::CaptureStatus::Failed => "ETW 启动失败：请允许管理员权限".into(),
+                _ => "ETW 监控已开启".into(),
+            };
+        }
+        cx.notify();
     }
 
     /// 勾选/取消一行。选择一旦变化，确认态立即复位——确认的必须是当前所见；
@@ -739,7 +870,7 @@ fn verdict_help(v: Verdict) -> (&'static str, Vec<&'static str>) {
         }
         Verdict::Rare => "偶用：历史里输入过，但窗口内没有任何执行迹象。",
         Verdict::Integration => "集成：没执行过，但被 shell 配置 / 别名引用——删除会破坏环境。",
-        Verdict::Unused => "未用：窗口内所有信号均无记录——唯一进入清理候选的档位。",
+        Verdict::Unused => "未用：窗口内所有信号均无记录——进入清理候选。\n例外：pip 库在没有 import 钩子覆盖时标「待验」，静默只是看不见，不进候选。",
     };
     (verdict_cn(v), vec![line])
 }
@@ -862,7 +993,13 @@ fn source_palette(s: SignalSource) -> (gpui::Rgba, gpui::Rgba) {
 /// 标题栏：徽标（呼应 exe 图标的放大镜）+ 名称 + 版本标识 + 副标题。
 /// 右侧只在有话要说时出现状态（审计中 / 失败）；成功后保持安静——
 /// 包数看图例「全部 N」，ETW 降级看警告横幅。
-fn title_bar(status: SharedString) -> impl IntoElement {
+fn title_bar(status: SharedString, capture: capture_host::CaptureStatus) -> impl IntoElement {
+    let (dot, label, color) = match capture {
+        capture_host::CaptureStatus::Starting => (0xfbbf24, capture.label(), 0xfbbf24),
+        capture_host::CaptureStatus::Running(_) => (0x4ade80, capture.label(), 0x4ade80),
+        capture_host::CaptureStatus::Failed => (0xf87171, "ETW 启动失败", 0xf87171),
+        capture_host::CaptureStatus::Stopped => (0x6b7280, "ETW 未运行", 0x9aa2ac),
+    };
     div()
         .flex()
         .items_center()
@@ -917,6 +1054,18 @@ fn title_bar(status: SharedString) -> impl IntoElement {
                 ),
         )
         .child(div().flex_1())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(rgb(0x1d2229))
+                .child(div().size(px(7.0)).rounded_full().bg(rgb(dot)))
+                .child(div().text_xs().text_color(rgb(color)).child(label)),
+        )
         .when(!status.is_empty(), |el| {
             el.child(div().text_sm().text_color(rgb(0x9aa2ac)).child(status))
         })
@@ -1111,6 +1260,8 @@ fn toolbar(
     verdict_filter: Option<Verdict>,
     ignored: &[String],
     panel: RightPanel,
+    row_filter: RowFilter,
+    view_counts: ViewCounts,
     this: Entity<AppState>,
 ) -> impl IntoElement {
     div()
@@ -1140,6 +1291,8 @@ fn toolbar(
                 )
         })
         .child(div().flex_1())
+        .child(div().text_xs().text_color(rgb(0x757d87)).child("视图"))
+        .child(view_tabs(row_filter, view_counts, this.clone()))
         .child(tool_button(
             "export-script",
             "导出脚本",
@@ -1213,6 +1366,51 @@ fn tool_button(
             this.update(app, |state: &mut AppState, cx| {
                 on_click(state, cx);
                 cx.notify();
+            });
+        })
+}
+
+/// 视图筛选分段控件：全部 / 根包 / 可删 / 未知。按钮上带当前行数，
+/// 切档只改可见集，不重跑审计。
+fn view_tabs(current: RowFilter, counts: ViewCounts, this: Entity<AppState>) -> impl IntoElement {
+    div()
+        .flex()
+        .gap_0p5()
+        .p_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0x2a2f37))
+        .bg(rgb(0x191d22))
+        .children(
+            RowFilter::ALL
+                .into_iter()
+                .map(|f| view_tab(f, current, counts.get(f), this.clone()))
+                .collect::<Vec<_>>(),
+        )
+}
+
+fn view_tab(
+    filter: RowFilter,
+    current: RowFilter,
+    count: usize,
+    this: Entity<AppState>,
+) -> impl IntoElement {
+    let active = filter == current;
+    let label = format!("{} {count}", filter.label());
+    div()
+        .id(SharedString::from(format!("view-{}", filter.label())))
+        .cursor_pointer()
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .bg(if active { rgb(0x2a3138) } else { rgb(0x191d22) })
+        .text_xs()
+        .text_color(if active { rgb(0x7aa2f7) } else { rgb(0x9aa2ac) })
+        .hover(|s| s.text_color(rgb(0xe3e6ea)))
+        .child(label)
+        .on_click(move |_e: &ClickEvent, _w: &mut Window, app: &mut App| {
+            this.update(app, |state: &mut AppState, cx| {
+                state.set_row_filter(filter, cx);
             });
         })
 }
@@ -1987,7 +2185,20 @@ fn package_row(
                         .items_center()
                         .gap_1()
                         .overflow_hidden()
-                        .child(row.name.clone()),
+                        .child(row.name.clone())
+                        // 依赖包在包名旁显式标注：它不是「用户装的工具」，
+                        // 删它会影响上面这些包——不提供勾选卸载
+                        .when(row.is_dependency, |el| {
+                            el.child(div().text_xs().text_color(rgb(0x757d87)).child("被依赖"))
+                        })
+                        // 纯库（无命令行入口）：可见但不提供一键卸载
+                        .when(row.is_library && !row.is_dependency, |el| {
+                            el.child(div().text_xs().text_color(rgb(0x757d87)).child("库"))
+                        })
+                        // 同名多环境：PATH 先命中的是另一份，这一份被遮住
+                        .when(row.shadowed, |el| {
+                            el.child(div().text_xs().text_color(rgb(0x757d87)).child("PATH 遮住"))
+                        }),
                 )
                 .child(
                     div()
@@ -2012,7 +2223,12 @@ fn package_row(
                         .items_center()
                         .gap_1()
                         .child(div().size(px(8.0)).rounded_full().bg(color))
-                        .child(div().text_color(color).child(verdict_cn(row.verdict))),
+                        .child(div().text_color(color).child(verdict_cn(row.verdict)))
+                        // 证据不可观测（执行/import 覆盖不足）：判定列显式标注，
+                        // 与「未用」区分——静默不等于没用，且不提供勾选卸载
+                        .when(row.unverifiable, |el| {
+                            el.child(div().text_xs().text_color(rgb(0x9aa2ac)).child("无法判断"))
+                        }),
                 )
                 .child(
                     div()
@@ -2078,6 +2294,21 @@ fn evidence_panel(row: Option<&Row>, this: Entity<AppState>) -> impl IntoElement
                             .font_family("Consolas")
                             .text_color(rgb(0x757d87))
                             .child(path_display(&p)),
+                    )
+                })
+                // 依赖图的反向边：删这个包会影响谁。只列前 6 个，其余给计数。
+                .when(!r.required_by.is_empty(), |el| {
+                    let names: Vec<String> = r.required_by.iter().take(6).cloned().collect();
+                    let suffix = if r.required_by.len() > names.len() {
+                        format!(" 等 {} 个", r.required_by.len())
+                    } else {
+                        format!(" {} 个", r.required_by.len())
+                    };
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x757d87))
+                            .child(format!("被依赖：{}{suffix}", names.join(", "))),
                     )
                 });
             for e in &r.evidence {
@@ -2939,7 +3170,7 @@ impl Render for AppState {
             .size_full()
             .bg(rgb(0x14171b))
             .text_color(rgb(0xe3e6ea))
-            .child(title_bar(status))
+            .child(title_bar(status, self.capture_status))
             .child(dashboard(&summary, verdict_filter, this.clone()))
             .child(manager_bar(&managers, manager_filter, this.clone()))
             // 检测环境行（多环境时才出现）：npm prefix / python 解释器一览
@@ -2949,6 +3180,8 @@ impl Render for AppState {
                 verdict_filter,
                 &ignored,
                 panel,
+                self.row_filter,
+                self.view_counts,
                 this.clone(),
             ))
             // 审计警告不再横贯顶部：已按 [tag] 归入右栏「信号与诊断」的对应信号组下方
@@ -3043,30 +3276,89 @@ impl Render for AppState {
     }
 }
 
+/// 单实例锁：同一用户会话只允许一个 GUI。第二个实例发现锁被占用时，
+/// 只把已有窗口叫到前台然后退出，避免两个采集端争抢同名 ETW 会话。
+fn acquire_instance_guard() -> Option<std::fs::File> {
+    let path = capture_host::data_dir()?.join("gui.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true);
+    // share_mode(0)：不让第二个进程打开同一个文件；进程退出时句柄释放。
+    opts.share_mode(0);
+    opts.open(&path).ok()
+}
+
+/// GUI 子系统没有稳定的 stderr 句柄：释放构建只把诊断留在 debug 控制台，
+/// 避免双击启动（无 console）时 `eprintln!` 写失败 panic。
+fn gui_note(_msg: std::fmt::Arguments<'_>) {
+    #[cfg(debug_assertions)]
+    eprintln!("{_msg}");
+}
+
 fn main() {
-    gpui_platform::application().run(|cx: &mut App| {
+    // 锁必须在启动采集/托盘之前拿；第二个实例直接复活已有窗口。
+    let _instance_guard = match capture_host::data_dir() {
+        Some(_) => match acquire_instance_guard() {
+            Some(f) => Some(f),
+            None => {
+                capture_host::show_main_window();
+                return;
+            }
+        },
+        None => None,
+    };
+    let settings = capture_host::GuiSettings::load();
+    let capture_status = if settings.capture_enabled {
+        capture_host::start(settings.atime_enabled)
+    } else {
+        capture_host::CaptureStatus::Stopped
+    };
+    let (tray_tx, tray_rx) = std::sync::mpsc::channel();
+    if let Err(e) = tray::start(tray_tx) {
+        gui_note(format_args!("[tray] unavailable: {e}"));
+    }
+
+    gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, gpui::size(px(1180.0), px(760.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                // 原生标题栏标题（缺省时标题栏是空的，任务栏/Alt-Tab 也跟着无名）
-                titlebar: Some(TitlebarOptions {
-                    title: Some("orphan-audit".into()),
+        // 先建实体再开窗：审计/托盘监听都不依赖 Window，可提前启动。
+        let state = cx.new(|cx| {
+            let mut state = AppState::loading(settings.clone(), capture_status, Some(tray_rx));
+            state.start_audit(cx);
+            state.start_tray_listener(cx);
+            state
+        });
+        let state_for_window = state.clone();
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // 原生标题栏标题（缺省时标题栏是空的，任务栏/Alt-Tab 也跟着无名）
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("orphan-audit".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |_window, cx| {
-                cx.new(|cx| {
-                    // 窗口先出现，审计移入后台线程（npm/python 等子进程探测耗时数秒，
-                    // 同步执行会让窗口迟迟不出现，观感为"卡死"）
-                    let mut state = AppState::loading();
-                    state.start_audit(cx);
-                    state
-                })
-            },
-        )
-        .unwrap();
+                },
+                move |_window, _cx| state_for_window,
+            )
+            .unwrap();
+
+        // 关闭窗口不退出：隐藏到托盘，采集端继续跑；只有托盘「退出」放行。
+        window
+            .update(cx, |_root, window, cx| {
+                let state = state.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    if QUIT_REQUESTED.load(Ordering::Acquire) {
+                        return true;
+                    }
+                    capture_host::hide_main_window();
+                    state.update(cx, |state, cx| {
+                        state.status_line = "已隐藏到托盘，ETW 监控继续".into();
+                        cx.notify();
+                    });
+                    false
+                });
+            })
+            .ok();
     });
 }
 
@@ -3088,12 +3380,15 @@ mod tests {
                 size_bytes: None,
                 confidence: Confidence::Exact,
                 is_dependency: false,
+                requires: Vec::new(),
+                required_by: Vec::new(),
             },
             verdict: Verdict::Unused,
             interactive_hits: 0,
             last_exec_days_ago: None,
             in_shell_config: false,
             newly_installed: false,
+            usage_unverifiable: false,
             evidence: Vec::new(),
         }
     }

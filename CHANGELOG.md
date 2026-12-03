@@ -6,6 +6,106 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [未发布]
 
+### 变更（2026-12-03，使用图改造）
+- **覆盖账本**：`coverage.rs` 解析采集端会话启停与心跳，四个通道给出覆盖区间；
+  覆盖不足时 `usage_unverifiable` 置位，GUI 显示「无法判断」，不生成卸载命令。
+- **import 精确归属**：Python/Node 钩子记录 `origin` 与解释器环境，模块按
+  `site-packages` / `node_modules` 根和 `dist-info` 归属到真正的包。
+- **全量包与依赖图**：pip 返回全部发行包；`Package` 增加 `requires` / `required_by`，
+  npm 读全局 `package.json` 依赖；`is_dependency` 改为「被别的包依赖」，不再等于隐藏。
+- **角色与自噪声**：`ProcessRole` 区分人/服务/Agent/构建/扫描器/安装器；扫描器、
+  安装器和审计工具自身事件不进使用证据。
+- **ETW v2**：事件追加 `pid` / `ppid` / `image` / `parent_image` / `session_id` /
+  `user_sid`，旧 v1 日志缺字段按 `None`；落库新增六列并幂等迁移，压缩时保留身份字段。
+  legacy 事件不带 `UserSID` 时按 PID 读进程令牌补齐。
+- **性能与存储**：按 basename 分桶、命令行归因只处理解释器/外壳/cargo、事件按
+  四元组合并、freelist ≥30% 时 VACUUM；DB 102MB→约 1.45MB。
+- **JSON schema v2**：`--json-v2` 输出 `{schema,results,coverage,removal,warnings}`；
+  `removal.candidate` 只允许未用 + 可观测 + 有卸载命令。
+- **GUI 四档视图**：全部 / 根包 / 可删 / 未知，按钮带行数，默认根包；切档只改
+  可见集，不重跑审计。依赖/库标注、PATH 遮住标记保留。
+- **4688 身份补齐**：解释器事件现在带 `pid/ppid/image/session_id/user_sid`；
+  SID 优先取 `SubjectUserSid`，session 按 PID 查，进程已退出时留空，不编造。
+- **GUI release 进 PR CI**：test 作业在 etw-capture release 后定位 Windows SDK 的
+  x64 `fxc.exe` 并真编 GUI release；tag 发布作业同样补该步骤，避免 release-only
+  问题漏到打 tag。README 写清 fxc 前置；`.gitignore` 加 `dist/`；根 `Cargo.toml`
+  删除未使用 `authors`，构建警告清零。
+- 规划与实现记录：`doc/PLAN-2026-12-03-usage-graph.md`、
+  `doc/IMPLEMENTATION-2026-12-03-usage-graph.md`。
+
+### 修复与优化（2026-11-24，准确性 / 性能 / 占用）
+- **ETW 坏时间戳不再伪装成刚执行**：`read_etw_log_since` 此前对缺失/非法 `ts`
+  回退 `Utc::now()`，损坏行会被当成当前使用证据；现跳过并计入 `invalid_timestamp`，
+  `audit` 输出显式警告。读取改流式，新增 `malformed / outside_window` 统计。
+- **转义多行命令行导致 12,769 行误判 malformed**：`EtwRecord` 字段由 `&str` 改 `String`；
+  pip 命令里的 `\n` / `\"` 不再让 serde_json 借出失败。新增转义多行回归测试。
+- **共享 site-packages 归属**：`module_to_package_map` 旧实现每个 pip 包重扫整根，
+  且第一个包通吃根下所有模块；现按 `install_path` 去重根、读每个 dist-info 的
+  `METADATA` / `top_level.txt`，把模块映射到真正 owner。新增回归测试。
+- **采集端噪声与自污染**：落盘前过滤 `conhost / wevtutil / qqpyusercenter / qqpytask`
+  （父名缓存先更新，归因不丢）；4688 轮询 5s→15s（120s 查询窗、8 倍重叠）；
+  共享 `EtwAppender` 64KB 批量写、每秒 flush，心跳新增 `filtered`。
+- **采集器串行**：六个清单采集器并行（固定顺序 join）；pip 解释器并行；
+  `--manager` 前置到采集层（旧实现只在结果层过滤，仍跑全部采集器）；空管理器警告；
+  `ORPHAN_AUDIT_TIMING=1` 输出采集器/解释器/阶段耗时。
+- **命令行归因热循环**：包级路径小写只算一次、命令行每事件只分词一次；
+  `cmdline-attribution` 从 2.249s 降至 61ms（本机同日志实测）。
+- **release 体积**：三个 workspace 加 `strip = "symbols"`；GUI 43.68→31.80MB、
+  CLI 5.99→4.38MB、采集端 5.77→4.15MB。LTO 未启用。
+- **GUI 黑色 console**：`gui/src/main.rs` 缺少 `windows_subsystem = "windows"`，
+  release 实际是 Console (3) 子系统（采集端才是 GUI 2）；启动时 GUI 自己拉起
+  黑色控制台。补 `#![cfg_attr(..., windows_subsystem = "windows")]`，并把 release
+  的 `eprintln!` 改为 debug-only（无 console 时不会因写 stderr 失败 panic）。
+  实测新 GUI PE `Subsystem=2`，无 `conhost.exe` 子进程。
+
+### 变更（2026-11-24，部署与验证）
+- **部署新 GUI**：`single-gui/orphan-audit-gui.exe` 替换为 strip 后构建；
+  采集端心跳 `written=152 filtered=139`（首批 291 个具名进程事件过滤 48%）。
+- **验证**：147 测试全过（core 112 / cli 3 / gui 24 / etw-capture 8）；
+  三 workspace fmt/clippy 清零；同一日志旧/新 CLI 33 包、0 verdict 差异；
+  交错 3 轮中位数 7.25→5.55s，静默单轮 6.14→3.56s。
+- 实现记录见 `doc/OPTIMIZATION-2026-11-24.md`；旧 ETW 日志/旧采集端副本/基准库未删，
+  待确认后清理。
+
+### 修复（2026-11-23，本机真实包校验）
+- **ETW 采集通道不可用**：Win11 26H2 build 26300 上 `Microsoft-Windows-Kernel-Process` +
+  `UserTrace` 的 `EnableTraceEx2` 成功、`logman` 会话与 provider 均在、“缓冲区已写入”持续增长，
+  但进程内 `process_from_handle` 收不到任何事件（`probe` 实测 `trace events handled: 0`）。
+  改用系统日志器 `KernelTrace` + legacy Process provider（事件 id 恒 0，**opcode 1 = 进程创建**），
+  同机 8 秒实测 682 条；父名缓存由 opcode 3 的 DCStart（rundown）预热。
+- **4688 与内核通道双计**：同一 python/node 进程两条通道各写一条，`executed` 计数翻倍；
+  改为按 PID + 120s 时间窗去重（4688 字段名修正为 `NewProcessId`）。
+- **cargo 插件共享 bin 目录误归因**：`~/.cargo/bin` 是 rustup 与全部插件的共享目录，
+  `cargo build` 的命令行命中该目录后曾把 `cargo-binstall/cargo-update/cargo-llvm-cov`
+  一起记成“执行过”。现在 cargo 只认插件 exe 本身或 `cargo <sub>` 分发。
+- **pip 依赖包误当全局 CLI 工具**：按 `Requires-Dist`（基础依赖、剔除 extra、PEP503 归一）
+  标记 `is_dependency` 并排除；实测 Python313 71 个带 console_scripts 的包中 49 个是依赖。
+- **pip 库“静默=看不见”**：无 import 钩子覆盖时一律 `usage_unverifiable`，不进清理候选
+  （GUI 判定列显示灰色「待验」，且不提供勾选卸载；`clean` 单独列出 skipped 原因）。
+- **uv tool 的 `install_path` 为空**（headroom-ai）：按 `UV_TOOL_DIR` / `%APPDATA%\uv\tools\<name>` 回填。
+- **winget 包 ID 用了目录名**：`astral-sh.uv_Microsoft.Winget.Source_…` →
+  `astral-sh.uv`，`winget uninstall --id` 不再必然失败（install_path 仍保留真实目录）。
+
+### 变更（2026-11-23，部署形态）
+- **GUI 单文件 + 托盘常驻**：采集端用 `include_bytes!` 嵌进 `orphan-audit-gui.exe`，运行时释放到
+  `%APPDATA%\orphan-audit\etw\etw-capture.exe`；GUI 以 `runas` 拉起采集端，`--parent-pid` 看门狗绑定生命周期，
+  GUI 退出/崩溃采集端自动退出。关闭窗口改为隐藏到托盘，托盘菜单「显示主界面 / 暂停·恢复监控 / 退出」。
+  单实例锁避免重复启动造成两个采集端争抢同名 ETW 会话。
+- **不再注册登录自启**：本机旧计划任务 `orphan-audit-etw-capture` 已删除；`etw-capture install` 退役为迁移提示，
+  避免旧脚本重新装回自启；`uninstall` 仍可清理旧任务。
+- **默认开启 ETW + atime**：`gui-settings.json` 默认 `capture_enabled=true` / `atime_enabled=true`；
+  采集端启动时执行 `fsutil behavior set disablelastaccess 0`（需 UAC）。本机 `DisableLastAccess=0`。
+- **采集端 4688 开关迁到启动路径**：每次采集启动幂等启用进程创建审计与命令行标志，失败只落 `capture.log`。
+- **GUI 拉起的采集端不再 AttachConsole 到启动终端**，避免在同一终端刷采集日志；前台子命令输出保留。
+- **hooks purge**：`orphan-audit hooks purge` 在 uninstall 之外删除钩子文件与 import 历史，支持完整回滚。
+
+### 新增
+- `orphan-audit-etw-capture.exe probe`：10 秒连通性自检，打印 manifest 通道与系统日志器通道的
+  `events_handled`、回调数、provider/opcode 分布与 ImageFileName 样本；同时落 `capture.log`。
+- 采集端 `capture.log` 心跳：首条事件、schema 失败、每 60s 计数
+  （`trace_events_handled / callback_events / written / schema_err / not_start / no_image`）。
+- README「ETW 与降级」补充 GUI 单文件 / 托盘 / 无计划任务 / atime 默认开启的部署关系。
+
 ## [0.3.0] - 2026-11-20
 
 > GUI 美化批次：审美 / 条理 / 易用性整体提升 + exe 图标 + 「？」悬停说明体系；

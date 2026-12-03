@@ -6,6 +6,86 @@ use orphan_audit_core::model::{
     Confidence, DetectedEnv, EnvKind, Manager, SignalSource, Verdict, VerdictResult,
 };
 
+/// 表格视图筛选：只决定哪些行显示，不改判定与可删资格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowFilter {
+    /// 全部包，包括依赖和纯库。
+    All,
+    /// 根包：不是别的包的依赖，也不是纯库。默认档，避免 300+ 行淹没顶层工具。
+    #[default]
+    Root,
+    /// 可删：未用 + 证据可观测 + 能生成卸载命令。
+    Removable,
+    /// 未知：使用情况无法判断（覆盖不足或没有 import 观测者）。
+    Unknown,
+}
+
+impl RowFilter {
+    pub const ALL: [RowFilter; 4] = [
+        RowFilter::All,
+        RowFilter::Root,
+        RowFilter::Removable,
+        RowFilter::Unknown,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RowFilter::All => "全部",
+            RowFilter::Root => "根包",
+            RowFilter::Removable => "可删",
+            RowFilter::Unknown => "未知",
+        }
+    }
+
+    pub fn matches(self, r: &Row) -> bool {
+        match self {
+            RowFilter::All => true,
+            RowFilter::Root => !r.is_dependency && !r.is_library,
+            RowFilter::Removable => r.removable && r.verdict == Verdict::Unused,
+            RowFilter::Unknown => r.unverifiable,
+        }
+    }
+}
+
+/// 工具条四个视图档位的行数（按当前判定/管理器筛选后的结果计算）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ViewCounts {
+    pub all: usize,
+    pub root: usize,
+    pub removable: usize,
+    pub unknown: usize,
+}
+
+impl ViewCounts {
+    pub fn from_rows(rows: &[Row]) -> Self {
+        let mut c = Self {
+            all: rows.len(),
+            ..Default::default()
+        };
+        for r in rows {
+            if !r.is_dependency && !r.is_library {
+                c.root += 1;
+            }
+            if r.removable && r.verdict == Verdict::Unused {
+                c.removable += 1;
+            }
+            if r.unverifiable {
+                c.unknown += 1;
+            }
+        }
+        c
+    }
+
+    pub fn get(self, f: RowFilter) -> usize {
+        match f {
+            RowFilter::All => self.all,
+            RowFilter::Root => self.root,
+            RowFilter::Removable => self.removable,
+            RowFilter::Unknown => self.unknown,
+        }
+    }
+}
+
 /// 单个包在表格里的一行。
 #[derive(Debug, Clone)]
 pub struct Row {
@@ -19,9 +99,12 @@ pub struct Row {
     pub env_label: Option<String>,
     /// 安装位置完整路径（证据面板展示，多实例时是归属的最终依据）。
     pub install_path: Option<String>,
-    /// 能否由 GUI 直接卸载（core 给得出卸载命令才显示勾选框；go 无清单包不可）。
+    /// 能否由 GUI 直接卸载（core 给得出卸载命令、且证据可观测才显示勾选框；
+    /// go 无清单包不可卸；pip 库在没有 import 观测者时不可一键删）。
     pub removable: bool,
     pub verdict: Verdict,
+    /// 证据不可观测（pip 库 + 无 import 钩子覆盖）：判定列显示「待验证」。
+    pub unverifiable: bool,
     pub typed: String,
     /// 排序用的交互命中数（与 typed 展示文案对应；不能按 "10 次" 这类文案排序）。
     pub typed_hits: u32,
@@ -37,6 +120,16 @@ pub struct Row {
     /// 新装观察期标注（不是信号证据，单独渲染）。
     pub observation: bool,
     pub confidence: String,
+    /// 它是别的包的依赖（依赖图反向边非空）。表格包名旁标「被依赖」，
+    /// 不提供勾选卸载；证据面板列出依赖它的包。
+    pub is_dependency: bool,
+    pub required_by: Vec<String>,
+    /// 没有任何命令行入口的纯库（只能被 import）。可见，但阶段 3 之前
+    /// 不提供一键卸载——删库的影响面要等依赖图完整后再判断。
+    pub is_library: bool,
+    /// 同名包在多个环境里都有，但 PATH 上先命中的是另一份（这份被遮住）。
+    /// 只影响展示与解释，不改变包本身的判定。
+    pub shadowed: bool,
 }
 
 /// 一条证据的展示单元：来源（决定 badge 配色与 ？ 说明内容）+ 细节文案。
@@ -270,6 +363,7 @@ pub fn warning_cn(w: &str) -> String {
                 rest.to_string()
             }
         }
+        "coverage" => format!("观测覆盖：{rest}"),
         "signal" if rest.starts_with("no ETW events") => {
             "观察窗口内没有任何 ETW 事件——判定仅依赖 shell 历史 + 访问时间；以管理员运行 `etw-capture install` 可开启常驻采集".into()
         }
@@ -456,6 +550,83 @@ pub fn package_env_label(
     }
 }
 
+/// 同名包跨环境时，按 PATH 顺序算出哪一份是“赢家”。
+///
+/// 只处理有明确命令目录的管理器；PATH 里找不到目录的包不参与比较（不硬猜）。
+/// 返回被遮住的结果索引（同组中 PATH 序号更大的那些）。
+fn shadowed_indices(results: &[VerdictResult]) -> std::collections::HashSet<usize> {
+    use std::collections::HashMap;
+    let path_dirs: Vec<String> = std::env::var_os("PATH")
+        .map(|p| {
+            p.to_string_lossy()
+                .split(';')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().trim_end_matches('\\').to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    if path_dirs.is_empty() {
+        return Default::default();
+    }
+    let rank = |p: &VerdictResult| -> Option<usize> {
+        let root = p.package.install_path.as_ref()?;
+        let dirs: Vec<std::path::PathBuf> = match p.package.manager {
+            Manager::Cargo | Manager::Winget => vec![root.clone()],
+            Manager::Npm => {
+                // scoped 包是 <prefix>\node_modules\@scope\pkg，不能只数两级父目录。
+                let prefix = root
+                    .ancestors()
+                    .find(|p| {
+                        p.file_name()
+                            .is_some_and(|n| n.eq_ignore_ascii_case("node_modules"))
+                    })
+                    .and_then(|p| p.parent())?;
+                vec![prefix.to_path_buf(), prefix.join("bin")]
+            }
+            Manager::Pip => {
+                let env = root.parent()?.parent()?;
+                let mut dirs = vec![env.join("Scripts"), env.join("bin")];
+                if let Some(user) = root.parent() {
+                    dirs.push(user.join("Scripts"));
+                }
+                dirs
+            }
+            Manager::Uv | Manager::Pipx => vec![root.join("Scripts"), root.join("bin")],
+            _ => return None,
+        };
+        dirs.iter()
+            .filter_map(|d| {
+                let key = d
+                    .to_string_lossy()
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase();
+                path_dirs.iter().position(|p| p == &key)
+            })
+            .min()
+    };
+    // (管理器, 小写包名) -> [(结果索引, PATH 序号)]
+    type ShadowGroup = HashMap<(Manager, String), Vec<(usize, Option<usize>)>>;
+    let mut groups: ShadowGroup = HashMap::new();
+    for (i, r) in results.iter().enumerate() {
+        groups
+            .entry((r.package.manager, r.package.name.to_ascii_lowercase()))
+            .or_default()
+            .push((i, rank(r)));
+    }
+    let mut out = std::collections::HashSet::new();
+    for entries in groups.into_values() {
+        let Some(best) = entries.iter().filter_map(|(_, rank)| *rank).min() else {
+            continue;
+        };
+        for (i, rank) in entries {
+            if rank.is_some_and(|r| r > best) {
+                out.insert(i);
+            }
+        }
+    }
+    out
+}
+
 /// 把审计结果转换为表格行，应用筛选与排序（排序维度 + 方向）。
 /// `verdict_filter`：Some(v) 只保留该档位的包（分布条/图例点击），None 不过滤。
 /// `npm_default`：默认全局 prefix（标「默认」用，与「环境」行同一判定）。
@@ -469,6 +640,7 @@ pub fn build_rows(
 ) -> Vec<Row> {
     // 每行都标注归属环境短名（用户指令：单环境也显示那一个）——
     // 无环境语义的管理器（cargo / go / winget）为 None，表格显示「—」
+    let shadowed = shadowed_indices(results);
     let mut rows: Vec<Row> = results
         .iter()
         .enumerate()
@@ -488,8 +660,10 @@ pub fn build_rows(
                 .install_path
                 .as_ref()
                 .map(|p| p.display().to_string()),
-            removable: orphan_audit_core::actions::uninstall_command(r).is_some(),
+            removable: orphan_audit_core::actions::uninstall_command(r).is_some()
+                && !r.usage_unverifiable,
             verdict: r.verdict,
+            unverifiable: r.usage_unverifiable,
             typed: if r.interactive_hits > 0 {
                 format!("{} 次", r.interactive_hits)
             } else {
@@ -510,6 +684,10 @@ pub fn build_rows(
             evidence: r.evidence.iter().map(evidence_line).collect(),
             observation: r.newly_installed,
             confidence: confidence_cn(r.package.confidence).to_string(),
+            is_dependency: r.package.is_dependency,
+            required_by: r.package.required_by.clone(),
+            is_library: r.package.binaries.is_empty(),
+            shadowed: shadowed.contains(&i),
         })
         .collect();
 
@@ -568,6 +746,7 @@ mod tests {
             last_exec_days_ago: days_ago,
             in_shell_config: false,
             newly_installed: false,
+            usage_unverifiable: false,
             evidence: vec![],
         }
     }
@@ -788,6 +967,45 @@ mod tests {
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "p1");
+    }
+
+    #[test]
+    fn view_filter_counts_and_matching() {
+        let active = result("active-tool", "active-tool", Verdict::Active, None);
+        let unused = result("dead-tool", "dead-tool", Verdict::Unused, None);
+        let mut dep = result("libdep", "libdep", Verdict::Unused, None);
+        dep.package.is_dependency = true;
+        dep.package.required_by = vec!["dead-tool".into()];
+        let mut unknown = result("unknown-lib", "unknown-lib", Verdict::Active, None);
+        unknown.package.binaries.clear();
+        unknown.usage_unverifiable = true;
+        let results = vec![active, unused, dep, unknown];
+
+        let rows = build_rows(&results, None, None, SortKey::Name, SortDir::Asc, None);
+        let counts = ViewCounts::from_rows(&rows);
+        assert_eq!(counts.all, 4);
+        // 依赖与纯库不进根包
+        assert_eq!(counts.root, 2);
+        // 只有未用、可观测、能生成卸载命令的根包算可删
+        assert_eq!(counts.removable, 1);
+        assert_eq!(counts.unknown, 1);
+
+        let shown = |f: RowFilter| rows.iter().filter(|r| f.matches(r)).count();
+        assert_eq!(shown(RowFilter::All), 4);
+        assert_eq!(shown(RowFilter::Root), 2);
+        assert_eq!(shown(RowFilter::Removable), 1);
+        assert_eq!(shown(RowFilter::Unknown), 1);
+        assert!(RowFilter::default() == RowFilter::Root);
+    }
+
+    #[test]
+    fn dependency_rows_carry_reverse_edges() {
+        let mut r = result("numpy", "numpy", Verdict::Unused, None);
+        r.package.is_dependency = true;
+        r.package.required_by = vec!["torch".into(), "datasets".into()];
+        let rows = build_rows(&[r], None, None, SortKey::Name, SortDir::Asc, None);
+        assert!(rows[0].is_dependency);
+        assert_eq!(rows[0].required_by, vec!["torch", "datasets"]);
     }
 
     #[test]

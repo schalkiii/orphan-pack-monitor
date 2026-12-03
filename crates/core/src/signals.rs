@@ -164,11 +164,7 @@ pub fn parse_plain_history(path: &Path, source: SignalSource) -> Result<HistoryR
             parse_zsh_history_line(line).unwrap_or((estimated.unwrap_or(mtime), line));
         total += 1;
         for cmd in split_commands(line_cmd) {
-            if let Some(bin) = real_command_name(&cmd) {
-                let mut ev = UsageEvent::new(bin, when, source);
-                ev.command_line = Some(cmd.to_string());
-                events.push(ev);
-            }
+            push_segment_events(&mut events, &cmd, when, source);
         }
     }
     Ok(HistoryResult {
@@ -229,11 +225,7 @@ fn parse_atuin(path: &Path) -> Result<HistoryResult> {
             .single()
             .unwrap_or_else(Utc::now);
         for part in split_commands(&cmd) {
-            if let Some(bin) = real_command_name(&part) {
-                let mut ev = UsageEvent::new(bin, when, SignalSource::History);
-                ev.command_line = Some(part.to_string());
-                events.push(ev);
-            }
+            push_segment_events(&mut events, &part, when, SignalSource::History);
         }
     }
     Ok(HistoryResult {
@@ -342,6 +334,95 @@ pub fn real_command_name(segment: &str) -> Option<String> {
         None
     } else {
         Some(name.to_string())
+    }
+}
+
+/// cargo 自带子命令（`cargo install` 等）。除这些之外的首个子命令词是**插件**
+/// （`cargo binstall` → 二进制 `cargo-binstall`）。
+const CARGO_BUILTIN_SUBCOMMANDS: &[&str] = &[
+    "add",
+    "bench",
+    "build",
+    "check",
+    "clean",
+    "doc",
+    "fetch",
+    "fix",
+    "generate-lockfile",
+    "help",
+    "info",
+    "init",
+    "install",
+    "locate-project",
+    "login",
+    "logout",
+    "metadata",
+    "new",
+    "owner",
+    "package",
+    "publish",
+    "read-manifest",
+    "remove",
+    "report",
+    "run",
+    "rustc",
+    "rustdoc",
+    "search",
+    "test",
+    "tree",
+    "uninstall",
+    "update",
+    "vendor",
+    "verify-project",
+    "version",
+    "yank",
+];
+
+/// `cargo-*` 插件的真实调用形态：`cargo binstall` / `cargo llvm-cov` /
+/// `cargo install-update`。cargo 插件安装出的二进制名是 `cargo-<sub>`，但用户在
+/// 终端敲的永远是 `cargo <sub>`——历史里不会出现 `cargo-<sub>` 这个命令词，
+/// 不补这条映射，cargo 插件类包永远拿不到交互证据（atime 关闭时必然误判 unused）。
+/// `+toolchain` / `--flag` / `KEY=VALUE` 不是子命令词，跳过。
+pub fn cargo_subcommand(segment: &str) -> Option<String> {
+    let normalized = segment.replace('\\', "/");
+    let words = shell_words::split(&normalized).ok()?;
+    let mut iter = words
+        .iter()
+        .skip_while(|w| !w.eq_ignore_ascii_case("cargo"));
+    iter.next()?; // cargo 本身
+    for w in iter {
+        if w.starts_with('-') || w.starts_with('+') || w.contains('=') {
+            continue;
+        }
+        let sub = w.to_ascii_lowercase();
+        if CARGO_BUILTIN_SUBCOMMANDS.contains(&sub.as_str()) {
+            return None; // 内置子命令不产生 cargo-<sub> 事件（没有这样的包）
+        }
+        return Some(format!("cargo-{sub}"));
+    }
+    None
+}
+
+/// 把一段命令归一化为事件：真实命令 + （cargo 插件时）`cargo-<sub>` 别名事件。
+/// 历史来源（PSReadLine / bash / Atuin）与后续任何纯文本来源共用同一逻辑。
+fn push_segment_events(
+    out: &mut Vec<UsageEvent>,
+    segment: &str,
+    when: DateTime<Utc>,
+    source: SignalSource,
+) {
+    let Some(bin) = real_command_name(segment) else {
+        return;
+    };
+    let mut ev = UsageEvent::new(bin.clone(), when, source);
+    ev.command_line = Some(segment.to_string());
+    out.push(ev);
+    if bin.eq_ignore_ascii_case("cargo") {
+        if let Some(plugin) = cargo_subcommand(segment) {
+            let mut ev = UsageEvent::new(plugin, when, source);
+            ev.command_line = Some(segment.to_string());
+            out.push(ev);
+        }
     }
 }
 
@@ -828,6 +909,48 @@ mod tests {
         assert!(parse_zsh_history_line("rg foo").is_none());
         assert!(parse_zsh_history_line(": no-ts;cmd").is_none());
         assert!(parse_zsh_history_line(": 1731987200:0 no semicolon").is_none());
+    }
+
+    #[test]
+    fn cargo_plugin_subcommands_map_to_cargo_dash_name() {
+        // 插件：`cargo binstall` 的真实二进制是 cargo-binstall
+        assert_eq!(
+            cargo_subcommand("cargo binstall ripgrep").as_deref(),
+            Some("cargo-binstall")
+        );
+        assert_eq!(
+            cargo_subcommand("cargo llvm-cov --html").as_deref(),
+            Some("cargo-llvm-cov")
+        );
+        // `cargo update` 是内置；cargo-update 工具的入口是 `cargo install-update`
+        assert_eq!(cargo_subcommand("cargo update").as_deref(), None);
+        assert_eq!(
+            cargo_subcommand("cargo install-update -a").as_deref(),
+            Some("cargo-install-update")
+        );
+        // toolchain / flag 不是子命令词
+        assert_eq!(
+            cargo_subcommand("cargo +nightly binstall fd-find").as_deref(),
+            Some("cargo-binstall")
+        );
+        assert_eq!(cargo_subcommand("cargo --version").as_deref(), None);
+        assert_eq!(cargo_subcommand("cargo build --release").as_deref(), None);
+        assert_eq!(cargo_subcommand("rg foo").as_deref(), None);
+    }
+
+    #[test]
+    fn history_emits_cargo_plugin_alias_event() {
+        let dir = std::env::temp_dir().join(format!("oa_cargo_hist_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("ConsoleHost_history.txt");
+        std::fs::write(&p, "cargo binstall fd-find\ncargo build --release\n").unwrap();
+        let r = parse_plain_history(&p, SignalSource::History).unwrap();
+        // 一行 `cargo binstall` 产出两个事件：cargo（真实命令）+ cargo-binstall（插件别名）
+        assert!(r.events.iter().any(|e| e.binary == "cargo"));
+        assert!(r.events.iter().any(|e| e.binary == "cargo-binstall"));
+        // 内置子命令不产生别名事件
+        assert!(!r.events.iter().any(|e| e.binary == "cargo-build"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

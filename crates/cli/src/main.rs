@@ -44,6 +44,11 @@ struct Cli {
     /// results，warnings 经 stderr 另行输出，ETW 降级状态不在 stdout JSON 中）
     #[arg(long, global = true)]
     json: bool,
+
+    /// JSON schema v2（audit 生效）：输出 {schema, results, coverage, removal, warnings}，
+    /// 旧 --json 的 results 数组保持不变
+    #[arg(long = "json-v2", global = true)]
+    json_v2: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -72,12 +77,26 @@ enum Commands {
         #[arg(value_enum)]
         action: HookAction,
     },
+    /// 打印各观测通道的覆盖区间（执行 / import / 历史 / 文件访问）
+    Coverage,
+    /// 打印一个包的直接依赖与被依赖（含安装环境）
+    Deps {
+        /// 包名（大小写不敏感；同名多环境会分别列出）
+        name: String,
+    },
+    /// 解释一个包为什么是这个判定：使用证据、覆盖情况、依赖关系
+    Why {
+        /// 包名（大小写不敏感；同名多环境会分别列出）
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum HookAction {
     Install,
     Uninstall,
+    /// 卸载钩子并删除钩子文件/import 历史日志（彻底回到安装前）。
+    Purge,
     Status,
 }
 
@@ -188,6 +207,28 @@ fn hooks_status() -> Result<()> {
     Ok(())
 }
 
+fn print_coverage(cov: &orphan_audit_core::coverage::CoverageLedger) {
+    use orphan_audit_core::coverage::CoverageStatus;
+    let window_days = (cov.window_end - cov.window_start).num_days().max(1);
+    println!("Observation coverage (window {window_days}d):");
+    for ch in [&cov.process, &cov.import, &cov.history, &cov.file_touch] {
+        let status = match ch.status {
+            CoverageStatus::Sufficient => "sufficient",
+            CoverageStatus::Partial => "partial",
+            CoverageStatus::Unobserved => "unobserved",
+            CoverageStatus::NotApplicable => "n/a",
+        };
+        let covered = ch.covered_days(cov.window_start, cov.window_end);
+        println!(
+            "  {:<10} {:<10} {:.2}d  {}",
+            ch.channel.as_str(),
+            status,
+            covered,
+            ch.note
+        );
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let since_days = parse_since(&cli.since)?;
@@ -206,11 +247,14 @@ fn main() -> Result<()> {
         Commands::Hooks { action } => match action {
             HookAction::Install => println!("{}", hooks::install()?),
             HookAction::Uninstall => println!("{}", hooks::uninstall()?),
+            HookAction::Purge => println!("{}", hooks::purge()?),
             HookAction::Status => hooks_status()?,
         },
         Commands::Audit => {
             let report = audit_with_paths(&config, &db)?;
-            if cli.json {
+            if cli.json_v2 {
+                println!("{}", serde_json::to_string_pretty(&report.to_json_v2())?);
+            } else if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report.results)?);
                 // 机器消费方也要看到降级（R12/R13 的「证据源死亡必须显式」）：
                 // stdout 保持纯 results（help 文档化的形状，jq 可解析），
@@ -253,6 +297,108 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Coverage => {
+            let report = audit_with_paths(&config, &db)?;
+            print_coverage(&report.coverage);
+        }
+        Commands::Deps { name } => {
+            let report = audit_with_paths(&config, &db)?;
+            let hits: Vec<_> = report
+                .results
+                .iter()
+                .filter(|r| r.package.name.eq_ignore_ascii_case(&name))
+                .collect();
+            if hits.is_empty() {
+                println!("No package named {name:?} in this inventory.");
+            }
+            for r in hits {
+                println!(
+                    "{} [{}] {}",
+                    r.package.name,
+                    r.package.manager,
+                    r.package
+                        .install_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "-".into())
+                );
+                println!(
+                    "  requires  : {}",
+                    if r.package.requires.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        r.package.requires.join(", ")
+                    }
+                );
+                println!(
+                    "  required by: {}",
+                    if r.package.required_by.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        r.package.required_by.join(", ")
+                    }
+                );
+                println!(
+                    "  library   : {}",
+                    if r.package.binaries.is_empty() {
+                        "yes (no command-line entry)"
+                    } else {
+                        "no"
+                    }
+                );
+            }
+        }
+        Commands::Why { name } => {
+            let report = audit_with_paths(&config, &db)?;
+            let hits: Vec<_> = report
+                .results
+                .iter()
+                .filter(|r| r.package.name.eq_ignore_ascii_case(&name))
+                .collect();
+            if hits.is_empty() {
+                println!("No package named {name:?} in this inventory.");
+            }
+            for r in hits {
+                println!(
+                    "{} [{}]  verdict={}  install_path={}",
+                    r.package.name,
+                    r.package.manager,
+                    r.verdict.as_str(),
+                    r.package
+                        .install_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "-".into())
+                );
+                if r.usage_unverifiable {
+                    println!("  usage: UNVERIFIABLE (覆盖不足，不能据此判断没用)");
+                }
+                println!(
+                    "  coverage: process={} | import={}",
+                    report.coverage.process.note, report.coverage.import.note
+                );
+                println!(
+                    "  requires: {} | required by: {}",
+                    if r.package.requires.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        r.package.requires.join(", ")
+                    },
+                    if r.package.required_by.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        r.package.required_by.join(", ")
+                    }
+                );
+                if r.evidence.is_empty() {
+                    println!("  evidence: none");
+                } else {
+                    for e in &r.evidence {
+                        println!("  [{}] {}", e.source.as_str(), e.detail);
+                    }
+                }
+            }
+        }
         Commands::Status => {
             let report = audit_with_paths(&config, &db)?;
             let mut counts: std::collections::BTreeMap<&str, u32> =
@@ -260,14 +406,34 @@ fn main() -> Result<()> {
             for r in &report.results {
                 *counts.entry(r.verdict.as_str()).or_default() += 1;
             }
+            let unverifiable = report
+                .results
+                .iter()
+                .filter(|r| r.usage_unverifiable)
+                .count() as u32;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&counts)?);
+                // 保持旧形状：verdict 小写键在顶层；新增字段只追加，不嵌套。
+                let mut out = serde_json::Map::new();
+                for (k, v) in &counts {
+                    out.insert((*k).to_string(), serde_json::json!(v));
+                }
+                out.insert("unverifiable".into(), serde_json::json!(unverifiable));
+                out.insert(
+                    "coverage".into(),
+                    serde_json::json!({
+                        "process": report.coverage.process.note,
+                        "import": report.coverage.import.note,
+                    }),
+                );
+                println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
                 println!("Packages inspected: {}", report.results.len());
                 for (k, v) in counts {
                     println!("  {:<12} {}", k, v);
                 }
+                println!("  {:<12} {}", "unverifiable", unverifiable);
                 println!("History entries : {}", report.history_total);
+                println!("Coverage        : {}", report.coverage.summary());
                 println!(
                     "ETW tracker     : {}",
                     if report.tracker.available {
@@ -369,6 +535,7 @@ mod tests {
             last_exec_days_ago: None,
             in_shell_config: false,
             newly_installed: false,
+            usage_unverifiable: false,
             evidence: vec![],
         };
         let v: serde_json::Value = serde_json::to_value(vec![r]).unwrap();

@@ -24,14 +24,20 @@
       );
     var seen = new Set();
 
-    function record(name) {
+    function record(name, resolved) {
       if (!name || seen.has(name)) return;
       seen.add(name);
       try {
         fs.mkdirSync(path.dirname(LOG), { recursive: true });
         fs.appendFileSync(
           LOG,
-          JSON.stringify({ kind: 'js', module: name, ts: new Date().toISOString() }) + '\n'
+          JSON.stringify({
+            kind: 'js',
+            module: name,
+            resolved: resolved || null,
+            exe: process.execPath,
+            ts: new Date().toISOString(),
+          }) + '\n'
         );
       } catch (e) {
         /* 采集绝不影响业务 */
@@ -59,7 +65,9 @@
     if (typeof mod.registerHooks === 'function') {
       mod.registerHooks({
         resolve: function (specifier, context, nextResolve) {
+          var result;
           try {
+            result = nextResolve(specifier, context);
             var isBare =
               specifier &&
               !specifier.startsWith('.') &&
@@ -71,12 +79,12 @@
                 specifier.charAt(0) === '@'
                   ? specifier.split('/').slice(0, 2).join('/')
                   : specifier.split('/')[0];
-              record(name);
+              record(name, result && result.url);
             }
           } catch (e) {
             /* 忽略 */
           }
-          return nextResolve(specifier, context);
+          return result || nextResolve(specifier, context);
         },
       });
     }
@@ -88,7 +96,7 @@
       ModuleCtor._load = function (request, parent, isMain) {
         try {
           var resolved = ModuleCtor._resolveFilename(request, parent);
-          record(pkgFromPath(resolved));
+          record(pkgFromPath(resolved), resolved);
         } catch (e) {
           /* 忽略 */
         }

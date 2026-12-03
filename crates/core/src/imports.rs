@@ -12,7 +12,7 @@
 //!   {"kind":"js","module":"firecrawl-cli","ts":"…","exe":"node.exe"}
 //! node 侧 module 已是 node_modules 首段包名（scoped 保留 @scope/pkg 形态）。
 
-use crate::model::{Package, SignalSource, UsageEvent};
+use crate::model::{Manager, Package, SignalSource, UsageEvent};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,269 @@ pub fn default_hook_dir() -> Option<PathBuf> {
 /// 钩子是否已安装（hooks install 部署的标记文件在钩子目录里；uninstall 会摘除）。
 pub fn hooks_installed() -> bool {
     default_hook_dir().is_some_and(|d| d.join("oa_node_hook.cjs").is_file())
+}
+
+/// 模块 / 文件路径 → 发行包的身份索引。
+///
+/// 这是 import 归因的核心：模块名（`fitz`）本身不是包名（`PyMuPDF`），
+/// 多个环境还可能各装一份同名包。优先级：
+/// 1. **精确 origin 路径**：dist 的 `RECORD` 列出 `fitz/__init__.py` →
+///    `site-packages/fitz/__init__.py` 的完整路径只属于一个包；
+/// 2. **npm/cargo 的安装目录前缀**：`node_modules/@scope/pkg/...` 归到该包；
+/// 3. **top_level.txt / RECORD 顶层名**：只在旧日志没有 origin 时兜底。
+///
+/// 边界：如果 origin 明确落在 site-packages / node_modules 里却匹配不到任何
+/// 已安装包，**不回退按模块名猜测**——那正是跨环境误归因的来源。
+#[derive(Debug, Clone, Default)]
+pub struct ModuleIndex {
+    /// 顶层模块名（小写）→ 包名。
+    by_module: HashMap<String, String>,
+    /// 精确文件路径（小写、正斜杠）→ 包名。
+    by_origin: HashMap<String, String>,
+    /// 安装目录前缀（小写、正斜杠）→ 包名；按长度降序，长前缀优先。
+    path_owners: Vec<(String, String)>,
+}
+
+impl ModuleIndex {
+    pub fn build(packages: &[Package]) -> Self {
+        let mut idx = Self::default();
+        // 同一个 site-packages 根只扫一遍：332 个包逐个扫整根会做 10 万次
+        // METADATA 读取。先按根分组，再一次性把该根里的 dist 归给 owner。
+        let mut python_roots: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for p in packages {
+            match p.manager {
+                Manager::Npm | Manager::Cargo => {
+                    if let Some(root) = &p.install_path {
+                        idx.path_owners.push((normalize_path(root), p.name.clone()));
+                    }
+                    // node 的 module 字段本身就是包名；cargo 的 bin 名也直接可用
+                    idx.by_module
+                        .entry(p.name.to_ascii_lowercase())
+                        .or_insert_with(|| p.name.clone());
+                    for b in &p.binaries {
+                        idx.by_module
+                            .entry(b.to_ascii_lowercase())
+                            .or_insert_with(|| p.name.clone());
+                    }
+                }
+                Manager::Pip | Manager::Uv | Manager::Pipx => {
+                    for root in python_site_roots(p) {
+                        python_roots.entry(root).or_default().push(p.name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (root, names) in python_roots {
+            idx.index_python_site(&root, &names);
+        }
+        idx.path_owners
+            .sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+        idx
+    }
+
+    fn index_python_site(&mut self, root: &Path, packages: &[String]) {
+        let owners: HashMap<String, &str> = packages
+            .iter()
+            .map(|p| (crate::inventory::normalize_dist_name(p), p.as_str()))
+            .collect();
+        for dist in dist_info_dirs(root) {
+            let Some(dist_name) = dist_metadata_name(&dist) else {
+                continue;
+            };
+            let Some(package) = owners.get(&crate::inventory::normalize_dist_name(&dist_name))
+            else {
+                continue;
+            };
+            for module in top_level_modules_for_dist(&dist) {
+                self.by_module
+                    .entry(module.to_ascii_lowercase())
+                    .or_insert_with(|| (*package).to_string());
+            }
+            for rel in record_files(&dist) {
+                let full = root.join(&rel);
+                self.by_origin
+                    .entry(normalize_path(&full))
+                    .or_insert_with(|| (*package).to_string());
+                if let Some(top) = top_component(&rel) {
+                    self.by_module
+                        .entry(top)
+                        .or_insert_with(|| (*package).to_string());
+                }
+            }
+        }
+    }
+
+    /// 顶层模块名 → 包名（`attribute_cmdline` 的 `python -m` 分支共用）。
+    pub fn module_map(&self) -> HashMap<String, String> {
+        self.by_module.clone()
+    }
+
+    /// 把一个 import 事件归到包名。`origin` 是钩子记录的模块文件路径
+    /// （Python 的 `spec.origin` / Node 的 `resolved`）。
+    pub fn resolve(&self, module: &str, origin: Option<&str>) -> Option<String> {
+        if let Some(origin) = origin {
+            let norm = normalize_path(Path::new(strip_file_url(origin)));
+            if let Some(pkg) = self.by_origin.get(&norm) {
+                return Some(pkg.clone());
+            }
+            if let Some((_, pkg)) = self
+                .path_owners
+                .iter()
+                .find(|(root, _)| path_under(&norm, root))
+            {
+                return Some(pkg.clone());
+            }
+            // 明确在第三方目录里却对不上：宁可丢掉，也不跨环境猜
+            if is_third_party_path(&norm) {
+                return None;
+            }
+        }
+        self.by_module.get(&module.to_ascii_lowercase()).cloned()
+    }
+}
+
+/// 把一行 import JSON 归因到包；没有可用映射时返回 None。
+pub fn read_import_events_since_indexed(
+    path: &Path,
+    since: Option<DateTime<Utc>>,
+    index: &ModuleIndex,
+) -> anyhow::Result<Vec<UsageEvent>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path)?;
+    let mut events = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let (Some(module), Some(ts_str)) = (
+            v.get("module").and_then(|x| x.as_str()),
+            v.get("ts").and_then(|x| x.as_str()),
+        ) else {
+            continue;
+        };
+        let Ok(ts) = DateTime::parse_from_rfc3339(ts_str) else {
+            continue;
+        };
+        let ts = ts.with_timezone(&Utc);
+        if since.is_some_and(|s| ts < s) {
+            continue;
+        }
+        let origin = v
+            .get("origin")
+            .and_then(|x| x.as_str())
+            .or_else(|| v.get("resolved").and_then(|x| x.as_str()));
+        let Some(package) = index.resolve(module, origin) else {
+            continue;
+        };
+        let mut ev = UsageEvent::new(package, ts, SignalSource::Import);
+        ev.command_line = origin.map(str::to_string);
+        events.push(ev);
+    }
+    Ok(events)
+}
+
+/// Python 侧的 site-packages 根（pip 直接给根；uv/pipx 给 venv 根）。
+fn python_site_roots(p: &Package) -> Vec<PathBuf> {
+    let Some(root) = p.install_path.as_ref() else {
+        return Vec::new();
+    };
+    if root.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy().to_ascii_lowercase();
+        n == "site-packages" || n == "dist-packages"
+    }) {
+        return vec![root.clone()];
+    }
+    let mut out = Vec::new();
+    let lib = root.join("Lib").join("site-packages");
+    if lib.is_dir() {
+        out.push(lib);
+    }
+    if let Ok(entries) = std::fs::read_dir(root.join("lib")) {
+        for e in entries.flatten() {
+            let sp = e.path().join("site-packages");
+            if sp.is_dir() {
+                out.push(sp);
+            }
+        }
+    }
+    out
+}
+
+/// 读 dist 的 `RECORD`，只保留可能是模块 origin 的文件（.py/.pyd/.so/.dll）。
+fn record_files(dist_dir: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(dist_dir.join("RECORD")) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let rel = line.split(',').next()?.trim();
+            if rel.is_empty() || rel.contains("..") {
+                return None;
+            }
+            let rel = rel.replace('\\', "/");
+            let lower = rel.to_ascii_lowercase();
+            (lower.ends_with(".py")
+                || lower.ends_with(".pyd")
+                || lower.ends_with(".so")
+                || lower.ends_with(".dll"))
+            .then_some(rel)
+        })
+        .collect()
+}
+
+/// 路径的顶层模块名：`fitz/__init__.py` → `fitz`，`cv2/cv2.pyd` → `cv2`。
+fn top_component(rel: &str) -> Option<String> {
+    let first = rel.split('/').next()?;
+    if first.is_empty()
+        || first == ".."
+        || first.ends_with(".dist-info")
+        || first.ends_with(".egg-info")
+        || first == "__pycache__"
+        || first == "Scripts"
+        || first == "bin"
+    {
+        return None;
+    }
+    let name = first
+        .strip_suffix(".py")
+        .or_else(|| first.strip_suffix(".pyd"))
+        .or_else(|| first.strip_suffix(".so"))
+        .or_else(|| first.strip_suffix(".dll"))
+        .unwrap_or(first);
+    (!name.is_empty()).then(|| name.to_ascii_lowercase())
+}
+
+fn normalize_path(p: &Path) -> String {
+    p.to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("//?/")
+        .to_ascii_lowercase()
+}
+
+fn strip_file_url(s: &str) -> &str {
+    s.strip_prefix("file:///")
+        .or_else(|| s.strip_prefix("file://"))
+        .unwrap_or(s)
+}
+
+fn path_under(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn is_third_party_path(norm: &str) -> bool {
+    norm.contains("/site-packages/")
+        || norm.contains("/dist-packages/")
+        || norm.contains("/node_modules/")
 }
 
 /// import 日志缺失时的降级警告；None = 正常态（日志在，或压根没装钩子）。
@@ -134,58 +397,114 @@ pub fn append_import_event(path: &Path, module: &str, kind: &str) -> anyhow::Res
 /// 构建 顶层模块名 -> 包名 映射（仅 pip 系：npm 的 import 事件本身就是包名）。
 /// 数据源是 site-packages 里各 `*.dist-info/top_level.txt`（pip 标准产物，
 /// 纯文件读取，不 spawn python——TSD 树内 python stdout 不可靠的教训同 npm）。
-/// 同名模块命中多个包时（极少见）保留先写入者，调用方不感知歧义。
+///
+/// 关键边界：多个 pip 包共享同一个 site-packages 根时，**根只扫一次**，
+/// 且模块归属由 `dist-info` 的包名决定——旧实现按“每个包扫一遍根、先写入者
+/// 通吃”会把整个根的所有模块都记到第一个包，既慢（×包数）又错。
 pub fn module_to_package_map(packages: &[Package]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+    use crate::inventory::normalize_dist_name;
+    use crate::model::Manager;
+
+    // 只保留当前审计清单里的 pip/uv/pipx 包名，避免把依赖包/系统包也映射进来。
+    let mut owners: HashMap<String, String> = HashMap::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut seen_roots = std::collections::HashSet::new();
     for p in packages {
-        // pip 的 install_path 就是 site-packages；uv/pipx 是工具 venv 根
-        // （dist-info 在其下的 Lib\site-packages）——布局随管理器走，
-        // 但 top_level.txt 的扫描逻辑完全一致，映射对三类管理器都成立
-        let roots: Vec<Option<PathBuf>> = match p.manager {
-            crate::model::Manager::Pip => vec![p.install_path.clone()],
-            crate::model::Manager::Uv | crate::model::Manager::Pipx => {
-                vec![p
-                    .install_path
-                    .as_ref()
-                    .map(|r| r.join("Lib").join("site-packages"))]
-            }
-            _ => vec![None],
+        let root = match p.manager {
+            Manager::Pip => p.install_path.clone(),
+            Manager::Uv | Manager::Pipx => p
+                .install_path
+                .as_ref()
+                .map(|r| r.join("Lib").join("site-packages")),
+            _ => None,
         };
-        for root in roots.into_iter().flatten() {
-            for module in top_level_modules(&root) {
+        if let Some(root) = root {
+            if seen_roots.insert(root.clone()) {
+                roots.push(root);
+            }
+            owners
+                .entry(normalize_dist_name(&p.name))
+                .or_insert_with(|| p.name.clone());
+        }
+    }
+
+    let mut map = HashMap::new();
+    for root in roots {
+        for dist in dist_info_dirs(&root) {
+            let Some(dist_name) = dist_metadata_name(&dist) else {
+                continue;
+            };
+            let Some(package_name) = owners.get(&normalize_dist_name(&dist_name)) else {
+                continue;
+            };
+            for module in top_level_modules_for_dist(&dist) {
                 map.entry(module.to_ascii_lowercase())
-                    .or_insert_with(|| p.name.clone());
+                    .or_insert_with(|| package_name.clone());
             }
         }
     }
     map
 }
 
-/// 枚举一个 site-packages 目录下所有 dist-info 的 top_level.txt 模块名。
-fn top_level_modules(site_packages: &Path) -> Vec<String> {
+/// 枚举一个 site-packages 目录下的 `*.dist-info` / `*.egg-info` 目录。
+fn dist_info_dirs(site_packages: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(site_packages) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !(name.ends_with(".dist-info") || name.ends_with(".egg-info")) {
-            continue;
-        }
-        let tl = e.path().join("top_level.txt");
-        let Ok(raw) = std::fs::read_to_string(&tl) else {
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            e.path().is_dir() && (name.ends_with(".dist-info") || name.ends_with(".egg-info"))
+        })
+        .map(|e| e.path())
+        .collect()
+}
+
+/// 从 `METADATA` / `PKG-INFO` 读取包名；缺失时从目录名去掉版本后缀。
+fn dist_metadata_name(dist_dir: &Path) -> Option<String> {
+    for file in ["METADATA", "PKG-INFO"] {
+        let Ok(raw) = std::fs::read_to_string(dist_dir.join(file)) else {
             continue;
         };
         for line in raw.lines() {
-            let m = line.trim();
-            if !m.is_empty() {
-                out.push(m.to_string());
+            if let Some(name) = line.strip_prefix("Name:") {
+                let name = name.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
             }
         }
     }
-    out.sort();
-    out.dedup();
-    out
+    let file_name = dist_dir.file_name()?.to_string_lossy().to_string();
+    let stem = file_name
+        .strip_suffix(".dist-info")
+        .or_else(|| file_name.strip_suffix(".egg-info"))?
+        .to_string();
+    // `<name>-<version>`：版本段以数字开头；包名内部允许连字符，
+    // 从右往左找第一个“数字开头”的段，避免把 `foo-bar-1.0` 截成 `foo`。
+    let mut parts: Vec<&str> = stem.split('-').collect();
+    while let Some(last) = parts.last() {
+        if last.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            parts.pop();
+        } else {
+            break;
+        }
+    }
+    let name = parts.join("-");
+    (!name.is_empty()).then_some(name)
+}
+
+/// 读取单个 dist-info 的 `top_level.txt` 模块名。
+fn top_level_modules_for_dist(dist_dir: &Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(dist_dir.join("top_level.txt")) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// 把带命令行的事件按命令行里的包路径/`-m 模块` 归因成包级事件。
@@ -199,12 +518,63 @@ pub fn attribute_cmdline(
     packages: &[Package],
     module_map: &HashMap<String, String>,
 ) -> Vec<UsageEvent> {
+    use crate::model::Manager;
+
+    // 路径小写化是事件 × 包的热循环里最贵的分配；包清单在整次归因中不变，
+    // 先算一次。按 packages 原顺序保留 Owner，归因输出顺序与旧实现一致。
+    enum Owner<'a> {
+        Cargo(&'a Package),
+        Path(&'a Package, String),
+    }
+    let owners: Vec<Owner<'_>> = packages
+        .iter()
+        .filter_map(|p| match p.manager {
+            Manager::Pip => None,
+            Manager::Cargo => Some(Owner::Cargo(p)),
+            _ => p
+                .install_path
+                .as_ref()
+                .map(|path| Owner::Path(p, path.to_string_lossy().to_ascii_lowercase())),
+        })
+        .collect();
+    let has_cargo = owners.iter().any(|owner| matches!(owner, Owner::Cargo(_)));
+
     let mut out = Vec::new();
     for ev in events {
+        // 只处理 ETW 命令行：import 事件已经按模块/RECORD 归因好了，
+        // 它的 command_line 是模块文件路径，拿它再跑一遍路径匹配既重复又慢
+        // （29 万条 import × 369 包的子串扫描是实测 6.6 秒的大头）。
+        if ev.source != SignalSource::Etw {
+            continue;
+        }
         let Some(cmd) = &ev.command_line else {
             continue;
         };
+        // 只有解释器/外壳/cargo 的命令行才可能指向包脚本；msedge、steam 这类
+        // 长命令行既不可能归因，做小写化和分词只是浪费（ETW 94k 条里大多数）。
+        let bin = crate::model::basename(&ev.binary).to_ascii_lowercase();
+        let relevant = matches!(
+            bin.as_str(),
+            "python.exe"
+                | "pythonw.exe"
+                | "node.exe"
+                | "node"
+                | "cmd.exe"
+                | "powershell.exe"
+                | "pwsh.exe"
+                | "bash.exe"
+                | "bash"
+                | "sh"
+        ) || bin.starts_with("cargo");
+        if !relevant {
+            continue;
+        }
         let cmd_lower = cmd.to_ascii_lowercase();
+        // 命令行分词只做一次：cargo 匹配需要 token，旧实现每个 cargo 包都
+        // 把整条（常含多行脚本的）命令行重新分一次词。
+        // 先做廉价的子串判断：不含 "cargo" 的命令行不可能命中任何 cargo 包，
+        // 不必为它分词（94k 条 ETW 里绝大多数是 msedge/powershell 的长命令行）。
+        let tokens = (has_cargo && cmd_lower.contains("cargo")).then(|| split_cmd_tokens(cmd));
         // 1) 命令行包含某包 install_path（大小写不敏感 + **边界**匹配——
         //    命令行引号/转义形态多变，路径子串是最稳健的锚点，但必须落在
         //    目录边界上：`node_modules\lodash` 是 `node_modules\lodash-cli`
@@ -212,18 +582,31 @@ pub fn attribute_cmdline(
         //    pip 除外：其 install_path 是同解释器全部 pip 包共享的
         //    site-packages 根，命中无法区分是哪个包——路径归因整体跳过，
         //    pip 的命令行归因由下方 `-m 模块` → top_level 映射承担）
-        for p in packages {
-            if p.manager == crate::model::Manager::Pip {
-                continue;
-            }
-            let Some(path) = &p.install_path else {
-                continue;
-            };
-            let path_str = path.to_string_lossy().to_ascii_lowercase();
-            if path_str.len() > 4 && contains_at_boundary(&cmd_lower, &path_str) {
-                let mut hit = UsageEvent::new(p.name.clone(), ev.timestamp, SignalSource::Import);
-                hit.command_line = Some(cmd.clone());
-                out.push(hit);
+        for owner in &owners {
+            match owner {
+                // cargo 的 install_path 是 rustup/插件共享的 bin 目录：
+                // `cargo.exe` 自己的命令行必然命中该目录，会把所有插件一起
+                // 归因成「执行过」。因此 cargo 只看可执行文件是否该插件，
+                // 或是否 `cargo <sub>` 分发。
+                Owner::Cargo(p) => {
+                    let matched = tokens
+                        .as_deref()
+                        .is_some_and(|toks| cargo_event_matches(toks, p));
+                    if matched {
+                        let mut hit =
+                            UsageEvent::new(p.name.clone(), ev.timestamp, SignalSource::Import);
+                        hit.command_line = Some(cmd.clone());
+                        out.push(hit);
+                    }
+                }
+                Owner::Path(p, path_str) => {
+                    if path_str.len() > 4 && contains_at_boundary(&cmd_lower, path_str) {
+                        let mut hit =
+                            UsageEvent::new(p.name.clone(), ev.timestamp, SignalSource::Import);
+                        hit.command_line = Some(cmd.clone());
+                        out.push(hit);
+                    }
+                }
             }
         }
         // 2) `python -m <模块>`：模块名经 top_level 映射归到包
@@ -251,6 +634,64 @@ fn contains_at_boundary(haystack: &str, needle: &str) -> bool {
         from += at + 1;
     }
     false
+}
+
+/// 按空白切分命令行，尊重双引号（路径常含空格：`"C:\Program Files\nodejs\node.exe"`）。
+fn split_cmd_tokens(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    for ch in cmd.chars() {
+        match ch {
+            '"' => in_quote = !in_quote,
+            c if c.is_whitespace() && !in_quote => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// cargo 事件是否真的在调用该插件：直接执行插件 exe（`cargo-binstall.exe`），
+/// 或经 cargo 分发（`cargo binstall` / `cargo install-update`）。仅凭共享的
+/// `~/.cargo/bin` 目录命中不算——那会把 `cargo build` 记成所有插件都被用过。
+/// `toks` 由调用方按事件预分词，避免每个 cargo 包重复切整条命令行。
+fn cargo_event_matches(toks: &[String], p: &Package) -> bool {
+    let Some(first) = toks.first() else {
+        return false;
+    };
+    let exec = first.trim_start_matches(r"\??\").to_ascii_lowercase();
+    let exec_base = crate::model::basename(&exec).to_ascii_lowercase();
+    let exec_stem = exec_base.trim_end_matches(".exe");
+    let is_plugin_exe = p
+        .binaries
+        .iter()
+        .any(|b| b.to_ascii_lowercase().trim_end_matches(".exe") == exec_stem);
+    if is_plugin_exe {
+        return true;
+    }
+    if exec_base != "cargo" && exec_base != "cargo.exe" {
+        return false;
+    }
+    let Some(sub) = toks
+        .iter()
+        .skip(1)
+        .find(|t| !t.starts_with('-'))
+        .map(|t| t.to_ascii_lowercase())
+    else {
+        return false;
+    };
+    let target = format!("cargo-{sub}");
+    p.binaries
+        .iter()
+        .any(|b| b.to_ascii_lowercase().trim_end_matches(".exe") == target)
+        || p.name.eq_ignore_ascii_case(&target)
 }
 
 /// 提取 `-m <模块>` 的模块名（只在 python 风格命令行里出现；取 -m 后首个 token）。
@@ -360,6 +801,31 @@ mod tests {
     }
 
     #[test]
+    fn module_map_shared_root_maps_each_dist_info_to_its_owner() {
+        let dir = std::env::temp_dir().join(format!("oa_imp_shared_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let site = dir.join("site-packages");
+        for (dist, pkg, module) in [
+            ("alpha-1.0.dist-info", "Alpha", "alpha_mod"),
+            ("beta-2.0.dist-info", "Beta", "beta_mod"),
+        ] {
+            let di = site.join(dist);
+            std::fs::create_dir_all(&di).unwrap();
+            std::fs::write(di.join("METADATA"), format!("Name: {pkg}\nVersion: 1.0\n")).unwrap();
+            std::fs::write(di.join("top_level.txt"), format!("{module}\n")).unwrap();
+        }
+        let mut alpha = Package::new("Alpha", Manager::Pip);
+        alpha.install_path = Some(site.clone());
+        let mut beta = Package::new("Beta", Manager::Pip);
+        beta.install_path = Some(site.clone());
+        let map = module_to_package_map(&[alpha, beta]);
+        // 旧实现按每个包扫整根、先写入者通吃，会把 beta_mod 也映射到 Alpha。
+        assert_eq!(map.get("alpha_mod").map(String::as_str), Some("Alpha"));
+        assert_eq!(map.get("beta_mod").map(String::as_str), Some("Beta"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn module_map_reads_top_level_txt() {
         let dir = std::env::temp_dir().join(format!("oa_imp_map_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -374,6 +840,146 @@ mod tests {
         assert_eq!(map.get("fitz").map(String::as_str), Some("PyMuPDF"));
         assert_eq!(map.get("pymupdf").map(String::as_str), Some("PyMuPDF"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn module_index_uses_record_origin_and_refuses_cross_env_guess() {
+        let dir = std::env::temp_dir().join(format!("oa_midx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let site = dir.join("site-packages");
+        let di = site.join("pymupdf-1.24.0.dist-info");
+        std::fs::create_dir_all(&di).unwrap();
+        std::fs::write(di.join("METADATA"), "Name: PyMuPDF\nVersion: 1.24.0\n").unwrap();
+        std::fs::write(
+            di.join("RECORD"),
+            "fitz/__init__.py,sha256=abc,10\nfitz/utils.py,sha256=def,20\n",
+        )
+        .unwrap();
+        let mut p = Package::new("PyMuPDF", Manager::Pip);
+        p.install_path = Some(site.clone());
+        let idx = ModuleIndex::build(&[p]);
+
+        // 精确 origin：即使模块名不是包名也能归对
+        let origin = site.join("fitz").join("__init__.py");
+        assert_eq!(
+            idx.resolve("fitz", Some(&origin.to_string_lossy())),
+            Some("PyMuPDF".into())
+        );
+        // 旧日志没有 origin：top_level.txt / RECORD 顶层名兜底
+        assert_eq!(idx.resolve("fitz", None), Some("PyMuPDF".into()));
+        // 明确在第三方目录却对不上：不按模块名跨环境猜（返回 None）
+        let foreign = dir
+            .join("other-env")
+            .join("site-packages")
+            .join("fitz")
+            .join("__init__.py");
+        assert_eq!(idx.resolve("fitz", Some(&foreign.to_string_lossy())), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn module_index_maps_node_modules_path_to_package() {
+        let idx = ModuleIndex::build(&[{
+            let mut p = Package::new("tokentracker-cli", Manager::Npm);
+            p.install_path = Some(PathBuf::from(r"C:\npm\node_modules\tokentracker-cli"));
+            p
+        }]);
+        // Node 钩子写 file:// URL；路径前缀归到包
+        assert_eq!(
+            idx.resolve(
+                "tokentracker-cli",
+                Some("file:///C:/npm/node_modules/tokentracker-cli/bin/tracker.js")
+            ),
+            Some("tokentracker-cli".into())
+        );
+        // 另一个 node_modules 下的同名目录不属于本包
+        assert_eq!(
+            idx.resolve(
+                "other",
+                Some("file:///D:/other/node_modules/other/index.js")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn indexed_import_reader_drops_unmapped_and_stdlib() {
+        let dir = std::env::temp_dir().join(format!("oa_idxread_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let site = dir.join("site-packages");
+        let di = site.join("pymupdf-1.24.0.dist-info");
+        std::fs::create_dir_all(&di).unwrap();
+        std::fs::write(di.join("METADATA"), "Name: PyMuPDF\n").unwrap();
+        std::fs::write(di.join("RECORD"), "fitz/__init__.py,,\n").unwrap();
+        let mut p = Package::new("PyMuPDF", Manager::Pip);
+        p.install_path = Some(site.clone());
+        let idx = ModuleIndex::build(&[p]);
+
+        let log = dir.join("events.jsonl");
+        let origin = site.join("fitz").join("__init__.py");
+        std::fs::write(
+            &log,
+            format!(
+                "{{\"kind\":\"py\",\"module\":\"fitz\",\"origin\":\"{}\",\"ts\":\"2026-12-03T00:00:00Z\"}}\n\
+                 {{\"kind\":\"py\",\"module\":\"datetime\",\"origin\":\"C:/Python313/Lib/datetime.py\",\"ts\":\"2026-12-03T00:00:01Z\"}}\n\
+                 {{\"kind\":\"py\",\"module\":\"unknown\",\"origin\":\"C:/x/site-packages/unknown/__init__.py\",\"ts\":\"2026-12-03T00:00:02Z\"}}\n",
+                origin.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let evs = read_import_events_since_indexed(&log, None, &idx).unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].binary, "PyMuPDF");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cargo_shared_bin_dir_does_not_attribute_cargo_itself() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 23, 0, 0, 0).unwrap();
+        let bin = PathBuf::from(r"C:\u\.cargo\bin");
+        let mut binstall = Package::new("cargo-binstall", Manager::Cargo);
+        binstall.install_path = Some(bin.clone());
+        binstall.binaries = vec!["cargo-binstall".into()];
+        let mut update = Package::new("cargo-update", Manager::Cargo);
+        update.install_path = Some(bin);
+        update.binaries = vec!["cargo-install-update".into()];
+        let pkgs = vec![binstall, update];
+        let map = HashMap::new();
+        let mk = |cmd: &str| {
+            let mut ev = UsageEvent::new("cargo.exe", now, SignalSource::Etw);
+            ev.command_line = Some(cmd.to_string());
+            ev
+        };
+
+        // rustup 的 cargo.exe 与插件共享 bin 目录：`cargo build` 不能把插件记成用过
+        let build = attribute_cmdline(
+            &[mk(r#""C:\u\.cargo\bin\cargo.exe" build --release"#)],
+            &pkgs,
+            &map,
+        );
+        assert!(build.is_empty(), "cargo build must not mark plugins used");
+
+        // 直接执行插件 exe / cargo <sub> 分发 → 正确归因
+        let direct = attribute_cmdline(
+            &[mk(r#""C:\u\.cargo\bin\cargo-binstall.exe" --version"#)],
+            &pkgs,
+            &map,
+        );
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].binary, "cargo-binstall");
+
+        let sub = attribute_cmdline(
+            &[mk(r#""C:\u\.cargo\bin\cargo.exe" binstall ripgrep"#)],
+            &pkgs,
+            &map,
+        );
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].binary, "cargo-binstall");
+
+        let update_sub = attribute_cmdline(&[mk("cargo install-update -a")], &pkgs, &map);
+        assert_eq!(update_sub.len(), 1);
+        assert_eq!(update_sub[0].binary, "cargo-update");
     }
 
     #[test]

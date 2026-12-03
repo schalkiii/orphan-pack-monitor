@@ -25,7 +25,7 @@ use orphan_audit_core::inventory::strip_exe;
 use orphan_audit_core::model::basename;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,33 +35,201 @@ const TRACE_NAME: &str = "orphan-audit-etw";
 const DEEP_TRACE_NAME: &str = "orphan-audit-deep";
 /// 登录自启计划任务名（install/uninstall/status 共用）。
 const TASK_NAME: &str = "orphan-audit-etw-capture";
-/// Kernel-Process 的进程创建事件 ID（2=退出、15/16=rundown，均只用于维护父名缓存）。
-const EVENT_PROCESS_START: u16 = 1;
+/// legacy Process provider 用 opcode 区分事件：1=start、2=stop、3=DCStart(rundown)、11=？
+/// （Win11 26H2 实测：会话建立时 621 条 opcode 3、20 条 opcode 1、17 条 opcode 2/11；
+/// event id 恒为 0，判断进程创建必须看 opcode）。
+const EVENT_PROCESS_START_OPCODE: u8 = 1;
 /// Microsoft-Windows-Kernel-Process（`logman query providers` 实测 GUID）。
 const KERNEL_PROCESS_GUID: &str = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716";
 /// 启用关键词：进程事件(0x10) + rundown(0x8000)——后者让会话建立时内核先下发
 /// 现存进程快照，父名缓存立即预热（用户早已开着的 shell 也能归因）。
 const KEYWORD_PROCESS_OR_RUNDOWN: u64 = 0x8010;
 /// 4688 轮询间隔（Security 日志查询；wevtutil 每次拉增量，EventRecordID 断点续传）。
-const POLL_4688_SECS: u64 = 5;
+/// 查询窗口 120 秒，15 秒轮询仍留有 8 倍重叠余量；5 秒会让采集端自己高频拉起
+/// wevtutil/conhost，既增加 CPU，也把自身轮询事件写进 ETW 日志（自污染）。
+const POLL_4688_SECS: u64 = 15;
 /// 视为「解释器」的进程镜像名——4688 只对这类进程写事件：它们的 binary 名
 /// 对包归因无意义（node/python 不对应任何包），必须靠命令行路径归因；其余 exe
 /// 的镜像名本身就是命令（Kernel-Process 已覆盖），写两遍只会双计。
 const INTERPRETER_IMAGES: &[&str] = &["node.exe", "python.exe", "pythonw.exe"];
+/// 采集端明确跳过的系统/输入法宿主：它们不是全局 CLI 包，写进日志只会稀释
+/// 有效事件、缩短 64MB 轮转覆盖时长。过滤发生在**落盘前**，父名缓存仍先更新，
+/// 因此这些进程作为父进程时，子进程的 parent 归因不受影响。
+const NOISE_BINARIES: &[&str] = &["conhost", "wevtutil", "qqpytask", "qqpyusercenter"];
+
+fn should_log_binary(binary: &str) -> bool {
+    let lower = binary.trim().to_ascii_lowercase();
+    let lower = lower.strip_suffix(".exe").unwrap_or(&lower);
+    !NOISE_BINARIES.contains(&lower)
+}
+
+/// 内核给的镜像路径可能带 `\??\`、`\SystemRoot\` 或 `\Device\HarddiskVolumeN\`
+/// 前缀。前两个可以无依赖地归一化；`\Device\...` 需要 QueryDosDevice 映射，
+/// 这里先剥离 `\??\` 保留原样，避免为了一个显示字段引入符号链接查询。
+fn normalize_image_path(raw: &str) -> String {
+    let s = raw.trim().trim_matches('"');
+    let s = s.strip_prefix(r"\??\").unwrap_or(s);
+    if let Some(rest) = s.strip_prefix(r"\SystemRoot\") {
+        if let Ok(root) = std::env::var("SystemRoot") {
+            return format!(r"{}\{}", root.trim_end_matches('\\'), rest);
+        }
+    }
+    s.to_string()
+}
+
+/// 从进程令牌读用户 SID。legacy Process 事件只给 SessionId、不给 UserSID
+/// （本机 Win11 26H2 实测），所以在事件回调里按 PID 查一次令牌。
+/// 权限不足（系统/其他用户进程）返回 None，不编造 SID。
+#[cfg(windows)]
+fn process_user_sid(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut token = std::ptr::null_mut();
+        let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+        CloseHandle(process);
+        if opened == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let got = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if got == 0 {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut raw) == 0 || raw.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(raw, len));
+        LocalFree(raw.cast());
+        Some(sid)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_user_sid(_pid: u32) -> Option<String> {
+    None
+}
+
+/// 进程所属 Windows 会话 ID。4688 事件本身不带 SessionId；事件到达时进程可能
+/// 已经退出，查不到就留空，不从父进程或当前会话猜。
+#[cfg(windows)]
+fn process_session_id(pid: u32) -> Option<u32> {
+    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0u32;
+    let ok = unsafe { ProcessIdToSessionId(pid, &mut session) };
+    (ok != 0).then_some(session)
+}
+
+#[cfg(not(windows))]
+fn process_session_id(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// 采集回调计数：守护形态没有控制台，`capture.log` 里只有「会话启动」时，
+/// 无法区分「内核没给事件」与「给了但每条都被过滤/落盘失败」。这几个计数器
+/// 由心跳定期落盘，是这条链路唯一的可观测窗口。
+#[derive(Default)]
+struct CallbackStats {
+    /// 回调总次数（会话给到的每条记录）
+    events: AtomicU64,
+    /// TDH schema 解析失败（拿不到字段定义，事件内容不可读）
+    schema_err: AtomicU64,
+    /// schema 可读但不是进程创建事件（退出/rundown 等，只用于维护父名缓存）
+    not_start: AtomicU64,
+    /// 进程创建事件但没有 ImageName（如 System Idle）
+    no_image: AtomicU64,
+    /// 命中噪声名单、未落盘的进程事件（conhost/wevtutil/输入法等）
+    filtered: AtomicU64,
+    /// 成功追加到 events.jsonl
+    written: AtomicU64,
+}
+
+/// 前台采集参数。GUI 拉起时通过 `--parent-pid` 绑定生命周期：GUI 退出/崩溃后
+/// 采集器在 2 秒内自行退出，不留后台孤儿进程。`--stop-file` 供无管理员权限的
+/// GUI 优雅停机（GUI 不需要终止高完整性进程）。
+#[derive(Debug, Default)]
+struct CaptureOptions {
+    parent_pid: Option<u32>,
+    stop_file: Option<PathBuf>,
+    enable_atime: bool,
+}
+
+fn parse_capture_options(args: &[String]) -> Result<CaptureOptions> {
+    let mut opts = CaptureOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--parent-pid" => {
+                let v = args.get(i + 1).context("--parent-pid requires a value")?;
+                opts.parent_pid = Some(v.parse().context("--parent-pid must be a number")?);
+                i += 2;
+            }
+            "--stop-file" => {
+                let v = args.get(i + 1).context("--stop-file requires a path")?;
+                opts.stop_file = Some(PathBuf::from(v));
+                i += 2;
+            }
+            "--enable-atime" => {
+                opts.enable_atime = true;
+                i += 1;
+            }
+            other => bail!("unknown argument: {other}"),
+        }
+    }
+    Ok(opts)
+}
 
 fn main() -> Result<()> {
-    attach_console_if_available();
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // GUI 拉起的采集端由父进程看门狗管理，不要挂到启动它的终端上刷日志。
+    let managed = args
+        .iter()
+        .any(|a| a == "--parent-pid" || a == "--stop-file");
+    if !managed {
+        attach_console_if_available();
+    }
+    match args.first().map(String::as_str) {
         Some("install") => return install(),
         Some("uninstall") => return uninstall(),
         Some("status") => return status(),
         Some("deep") => return run_deep(),
+        Some("probe") => return probe(),
+        Some(other) if other.starts_with('-') => {}
         Some(other) => {
-            bail!("unknown subcommand: {other}\nusage: etw-capture.exe [install|uninstall|status|deep]")
+            bail!("unknown subcommand: {other}\nusage: etw-capture.exe [install|uninstall|status|deep|probe] [--parent-pid N] [--stop-file PATH] [--enable-atime]")
         }
         None => {}
     }
-    run_capture()
+    let opts = parse_capture_options(&args)?;
+    run_capture(opts)
 }
 
 /// GUI 子系统（release）下衔接交互输出：AttachConsole 挂到父进程的控制台，
@@ -113,16 +281,7 @@ fn attach_console_if_available() {
 #[cfg(any(not(windows), debug_assertions))]
 fn attach_console_if_available() {}
 
-/// 部署位置：数据目录（与 events.jsonl 同根，由 core 的日志路径反推，避免重复约定）。
-fn deployed_exe() -> Option<PathBuf> {
-    etw::default_log_path()?
-        .parent()?
-        .parent()?
-        .join("etw-capture.exe")
-        .into()
-}
-
-/// 采集进程（部署名 etw-capture.exe）是否在跑。status 展示与 install 升级停机复用。
+/// 采集进程（部署名 etw-capture.exe）是否在跑。status 展示复用。
 fn capture_running() -> bool {
     run_hidden("tasklist", &["/FI", "IMAGENAME eq etw-capture.exe", "/NH"])
         .map(|o| {
@@ -134,90 +293,14 @@ fn capture_running() -> bool {
         .unwrap_or(false)
 }
 
-/// 注册计划任务：复制自身到数据目录 + schtasks ONLOGON/HIGHEST + 立即启动一次。
-/// release 构建为 GUI 子系统，登录拉起不弹控制台窗口（守护诊断落 capture.log）。
+/// 独立安装入口已退役：采集端现在由 GUI 持有生命周期（托盘常驻，GUI 退出即停），
+/// 不再注册登录计划任务。保留 `install` 子命令只为打印迁移提示，避免旧脚本
+/// 静默地把登录自启重新装回来。
 fn install() -> Result<()> {
-    if !etw::is_elevated() {
-        bail!("install requires administrator privileges; run from an elevated terminal");
-    }
-    let dest = deployed_exe().context("cannot determine data directory")?;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
-    let src = std::env::current_exe().context("locating current executable")?;
-    // 同路径重装（已部署的 exe 上再跑 install）：跳过自我复制（Windows 下会报错）
-    if std::fs::canonicalize(&src).ok() != std::fs::canonicalize(&dest).ok() {
-        // 升级场景：部署目标正在运行——Windows 锁定运行中的 exe，必须先停再拷。
-        // 先优雅停会话（进程随会话退出），超时再强制结束任务
-        if capture_running() {
-            println!("Stopping running capture before update...");
-            let _ = stop_trace_by_name(TRACE_NAME);
-            for _ in 0..15 {
-                if !capture_running() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            if capture_running() {
-                let _ = run_hidden("schtasks", &["/End", "/TN", TASK_NAME]);
-                for _ in 0..15 {
-                    if !capture_running() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-            }
-            if capture_running() {
-                bail!(
-                    "deployed capture is still running; end it manually \
-                     (taskkill /IM etw-capture.exe) and retry"
-                );
-            }
-        }
-        std::fs::copy(&src, &dest).with_context(|| format!("copying to {}", dest.display()))?;
-    }
-    let tr = format!("\"{}\"", dest.display());
-    let out = run_hidden(
-        "schtasks",
-        &[
-            "/Create", "/F", "/TN", TASK_NAME, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST",
-        ],
+    bail!(
+        "standalone install was retired: launch orphan-audit-gui.exe instead; \
+         ETW starts with the GUI and runs in the tray (no logon task)"
     )
-    .context("running schtasks /Create")?;
-    if !out.status.success() {
-        bail!(
-            "schtasks /Create failed: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    // schtasks 创建的任务默认「电池模式停止 + 72 小时执行时限」——两者都会杀死
-    // 常驻采集（实测 2026-11-18：笔记本切电池即被调度器终止）。schtasks 没有
-    // 对应开关，用 PowerShell 把设置改为「电池可启停容忍 + 无时限」
-    let patch = format!(
-        "Set-ScheduledTask -TaskName '{TASK_NAME}' -Settings \
-         (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries \
-         -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero))"
-    );
-    // 补丁失败不阻断 install（任务仍可用默认设置运行），但必须把退化暴露出来
-    match run_hidden("powershell", &["-NoProfile", "-Command", &patch]) {
-        Ok(o) if o.status.success() => {}
-        other => eprintln!(
-            "[etw-capture] task settings patch failed (battery/72h defaults remain): {other:?}"
-        ),
-    }
-    // 注册后立即启动一次，不用等下次登录才生效
-    let _ = run_hidden("schtasks", &["/Run", "/TN", TASK_NAME]);
-    // 4688 命令行审计（幂等）：安全日志的进程创建事件已含完整命令行后，
-    // 常驻轮询能把 node/python 的脚本路径归因到包（ETW 内核事件已无命令行字段）
-    enable_4688_cmdline();
-    println!("Scheduled task '{TASK_NAME}' installed (runs at logon, HIGHEST privileges).");
-    println!("Executable: {}", dest.display());
-    if let Some(log) = etw::default_log_path() {
-        println!("Log: {}", log.display());
-    }
-    Ok(())
 }
 
 /// 删除计划任务并停掉采集会话；运行中的采集进程会随会话停止自行退出。
@@ -358,19 +441,206 @@ fn rotate_log_if_huge(log: &std::path::Path, max: u64) {
     }
 }
 
-/// 前台采集（默认形态；计划任务启动的也是这个形态）。
-fn run_capture() -> Result<()> {
+/// 10 秒连通性探针：回答「这台机器上 ETW 到底给不给事件」。
+/// 不看 events.jsonl 猜，直接打印 ferrisetw 收到的事件数、回调命中数与
+/// provider/event id 分布——会话里事件在流、回调却为零，就是 provider GUID
+/// 不匹配（ferrisetw 按 GUID 严格相等分发回调）。
+fn probe() -> Result<()> {
+    if !etw::is_elevated() {
+        bail!("probe requires administrator privileges; run from an elevated terminal");
+    }
+    const PROBE_TRACE: &str = "orphan-audit-probe";
+    /// 内核 provider 事件在用户会话中改由 SystemTraceProvider 投递时的 GUID。
+    const SYSTEM_TRACE_PROVIDER_GUID: &str = "9e814aad-3204-11d2-9a82-006008a86939";
+    const PROBE_SECS: u64 = 10;
+
+    let _ = stop_trace_by_name(PROBE_TRACE);
+    let stats: Arc<CallbackStats> = Arc::new(CallbackStats::default());
+    let dist: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let samples: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let on_event = {
+        let stats = Arc::clone(&stats);
+        let dist = Arc::clone(&dist);
+        let samples = Arc::clone(&samples);
+        Arc::new(move |record: &EventRecord, locator: &SchemaLocator| {
+            stats.events.fetch_add(1, Ordering::Relaxed);
+            let key = format!(
+                "{:?}/event {}/opcode {}",
+                record.provider_id(),
+                record.event_id(),
+                record.opcode()
+            );
+            if let Ok(mut d) = dist.lock() {
+                *d.entry(key).or_insert(0) += 1;
+            }
+            match locator.event_schema(record) {
+                Ok(schema) => {
+                    let parser = Parser::create(record, &schema);
+                    for field in ["ImageName", "ImageFileName"] {
+                        if let Ok(v) = parser.try_parse::<String>(field) {
+                            if let Ok(mut s) = samples.lock() {
+                                if s.len() < 12 {
+                                    s.push(format!("opcode {} {field}={v}", record.opcode()));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    stats.schema_err.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        })
+    };
+    let cb1 = {
+        let f = Arc::clone(&on_event);
+        move |r: &EventRecord, l: &SchemaLocator| f(r, l)
+    };
+    let cb2 = {
+        let f = Arc::clone(&on_event);
+        move |r: &EventRecord, l: &SchemaLocator| f(r, l)
+    };
+
+    let manifest_provider = Provider::by_guid(KERNEL_PROCESS_GUID)
+        .any(KEYWORD_PROCESS_OR_RUNDOWN)
+        .add_callback(cb1)
+        .build();
+    let system_provider = Provider::by_guid(SYSTEM_TRACE_PROVIDER_GUID)
+        .any(0x10) // EVENT_TRACE_FLAG_PROCESS
+        .add_callback(cb2)
+        .build();
+
+    let (trace, handle) = UserTrace::new()
+        .named(PROBE_TRACE.to_string())
+        .enable(manifest_provider)
+        .enable(system_provider)
+        .start()
+        .map_err(|e| anyhow!("failed to start probe session: {e:?}"))?;
+    std::thread::spawn(move || {
+        let _ = UserTrace::process_from_handle(handle);
+    });
+
+    // release 是 GUI 子系统：没有可继承的控制台时 println 静默丢弃，
+    // 所以探针结论同时写 capture.log（diag 的唯一落盘出口）。
+    let emit = |msg: String| {
+        println!("{msg}");
+        log_diag(&msg);
+    };
+    emit(format!(
+        "Probe running for {PROBE_SECS}s — start some programs now..."
+    ));
+    std::thread::sleep(Duration::from_secs(PROBE_SECS));
+
+    let handled = trace.events_handled();
+    emit(format!("trace events handled : {handled}"));
+    emit(format!(
+        "callback invocations : {}",
+        stats.events.load(Ordering::Relaxed)
+    ));
+    emit(format!(
+        "schema errors        : {}",
+        stats.schema_err.load(Ordering::Relaxed)
+    ));
+    if let Ok(d) = dist.lock() {
+        emit("provider/event distribution:".to_string());
+        let mut rows: Vec<_> = d.iter().collect();
+        rows.sort_by_key(|(_, v)| std::cmp::Reverse(**v));
+        for (k, v) in rows {
+            emit(format!("  {k} => {v}"));
+        }
+    }
+    if let Ok(s) = samples.lock() {
+        if !s.is_empty() {
+            emit("sample image fields:".to_string());
+            for line in s.iter() {
+                emit(format!("  {line}"));
+            }
+        }
+    }
+    let _ = trace.stop();
+
+    // 第二阶段：系统日志器（KernelTrace + legacy kernel provider）。
+    // 上面 manifest provider 在用户会话里 0 事件时，内核 provider 仍可经
+    // legacy 通道投递（字段名 ImageFileName，provider 为 PROCESS_GUID）。
+    let kernel_events_before = stats.events.load(Ordering::Relaxed);
+    let kernel_cb = {
+        let f = Arc::clone(&on_event);
+        move |r: &EventRecord, l: &SchemaLocator| f(r, l)
+    };
+    let kernel_provider = Provider::kernel(&kernel_providers::PROCESS_PROVIDER)
+        .add_callback(kernel_cb)
+        .build();
+    match KernelTrace::new()
+        .named("orphan-audit-probe-k".to_string())
+        .enable(kernel_provider)
+        .start()
+    {
+        Ok((ktrace, khandle)) => {
+            std::thread::spawn(move || {
+                let _ = KernelTrace::process_from_handle(khandle);
+            });
+            emit("kernel trace started — sampling 8s...".to_string());
+            std::thread::sleep(Duration::from_secs(8));
+            let after = stats.events.load(Ordering::Relaxed);
+            emit(format!(
+                "kernel trace events handled: {}",
+                ktrace.events_handled()
+            ));
+            emit(format!(
+                "kernel callback invocations: {}",
+                after - kernel_events_before
+            ));
+            if let Ok(d) = dist.lock() {
+                let mut rows: Vec<_> = d.iter().collect();
+                rows.sort_by_key(|(_, v)| std::cmp::Reverse(**v));
+                for (k, v) in rows {
+                    emit(format!("  (kernel) {k} => {v}"));
+                }
+            }
+            if let Ok(s) = samples.lock() {
+                for line in s.iter() {
+                    emit(format!("  (kernel sample) {line}"));
+                }
+            }
+            let _ = ktrace.stop();
+        }
+        Err(e) => emit(format!("kernel trace failed: {e:?}")),
+    }
+    Ok(())
+}
+
+/// 前台采集（默认形态；GUI 托盘/计划任务启动的也是这个形态）。
+fn run_capture(opts: CaptureOptions) -> Result<()> {
     if !etw::is_elevated() {
         bail!("orphan-audit-etw-capture requires administrator privileges; run from an elevated terminal");
     }
+    if opts.enable_atime {
+        enable_atime();
+    }
+    // 4688 命令行审计是 node/python 归因的依赖：幂等启用，失败只落诊断日志。
+    enable_4688_cmdline();
     let Some(log) = etw::default_log_path() else {
         bail!("cannot determine data directory for events.jsonl");
     };
     rotate_log_if_huge(&log, MAX_LOG_BYTES);
+    // 一次打开、批量写入：回调高频路径不再逐事件 open/write/close。
+    // 主循环每秒 flush，审计侧最多延迟约 1 秒看到新事件。
+    let sink = Arc::new(Mutex::new(etw::EtwAppender::open(&log)?));
+    // 停机标志可能来自上一次 GUI 会话；本次启动先清掉，否则采集器会立刻退出。
+    if let Some(stop) = opts.stop_file.as_ref() {
+        let _ = std::fs::remove_file(stop);
+    }
+    if let Some(pid_file) = pid_file_path() {
+        if let Some(parent) = pid_file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&pid_file, std::process::id().to_string());
+    }
     // 停掉上次异常退出可能残留的会话（失败说明本来就没有，忽略）
     let _ = stop_trace_by_name(TRACE_NAME);
 
-    println!("Capturing process starts (Microsoft-Windows-Kernel-Process)");
+    println!("Capturing process starts (kernel Process provider)");
     println!("Log: {}", log.display());
     println!("Press Ctrl+C to stop.");
     // 守护形态（计划任务拉起）没有控制台，上面三行没人看见——启动事实落诊断日志
@@ -379,64 +649,131 @@ fn run_capture() -> Result<()> {
         std::process::id()
     ));
 
-    // PID -> ImageName 缓存：事件只带 ParentProcessID（数字），父进程名从本会话
-    // 见过的进程解析（start/stop/rundown 事件都会刷新缓存）。
+    // PID -> image 缓存：legacy Process 事件只带 ParentId（数字），父名从同一会话
+    // 见到的进程解析（opcode 3 的 rundown 让缓存覆盖采集前已启动的进程）。
     let parent_names: Arc<Mutex<HashMap<u32, String>>> = Arc::new(Mutex::new(HashMap::new()));
+    // 内核通道写过的 PID（时间戳）：4688 只补解释器命令行，但同一进程两条通道都会看到，
+    // 按 PID+时间窗去重，避免 executed 计数翻倍。
+    let etw_pids: Arc<Mutex<HashMap<u32, chrono::DateTime<chrono::Utc>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let log: Arc<PathBuf> = Arc::new(log);
 
-    let cb_log = Arc::clone(&log);
+    let cb_sink = Arc::clone(&sink);
     let cb_parents = Arc::clone(&parent_names);
+    let cb_pids = Arc::clone(&etw_pids);
+    let stats: Arc<CallbackStats> = Arc::new(CallbackStats::default());
+    let cb_stats = Arc::clone(&stats);
     let callback = move |record: &EventRecord, locator: &SchemaLocator| {
+        // 第一条记录单独记一行：能区分「内核从未回调」与「回调了但都失败」
+        if cb_stats.events.fetch_add(1, Ordering::Relaxed) == 0 {
+            diag(&format!(
+                "first event received (provider {:?}, event id {}, opcode {})",
+                record.provider_id(),
+                record.event_id(),
+                record.opcode()
+            ));
+        }
         let Ok(schema) = locator.event_schema(record) else {
+            if cb_stats.schema_err.fetch_add(1, Ordering::Relaxed) == 0 {
+                diag(&format!(
+                    "event_schema lookup failed (event id {}, provider {:?}) — TDH cannot resolve fields",
+                    record.event_id(),
+                    record.provider_id()
+                ));
+            }
             return;
         };
         let parser = Parser::create(record, &schema);
-        // 主体 PID 优先取事件属性，缺失时回退 header（Kernel-Process 两者一致）
+        // legacy Process 事件字段：ProcessId / ParentId / ImageFileName
         let pid = parser
-            .try_parse::<u32>("ProcessID")
+            .try_parse::<u32>("ProcessId")
             .unwrap_or_else(|_| record.process_id());
-        // 任意带 ImageName 的事件都维护缓存；rundown 让缓存覆盖采集前已启动的进程
-        if let Ok(image) = parser.try_parse::<String>("ImageName") {
+        // 任意带镜像名的事件都维护缓存；opcode 3 的 rundown 让缓存覆盖采集前已启动的进程。
+        // 缓存完整路径（v2 的 parent_image），父进程名字仍从 basename 取。
+        if let Ok(image) = parser.try_parse::<String>("ImageFileName") {
+            let image = normalize_image_path(&image);
             if let Ok(mut cache) = cb_parents.lock() {
                 cache.insert(pid, image);
             }
         }
-        if record.event_id() != EVENT_PROCESS_START {
+        // 注意：legacy 通道 event id 恒为 0，进程创建只能看 opcode（1=start）
+        if record.opcode() != EVENT_PROCESS_START_OPCODE {
+            cb_stats.not_start.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        let Ok(image_name) = parser.try_parse::<String>("ImageName") else {
+        let Ok(image_name) = parser.try_parse::<String>("ImageFileName") else {
+            cb_stats.no_image.fetch_add(1, Ordering::Relaxed);
             return; // 无镜像名的创建事件（如 System Idle Process）跳过
         };
-        // 实测（Win11 build 28000）：Kernel-Process event 1 的 schema 已无 CommandLine
-        // 属性（TDH NotFound），cmd 恒为 null；契约允许缺省，归因用 binary+parent（见 DESIGN.md）。
+        let image_name = normalize_image_path(&image_name);
+        // legacy Process 事件没有 CommandLine；解释器（node/python）的命令行由 4688 轮询补齐
         let command_line = parser.try_parse::<String>("CommandLine").ok();
-        let parent = parser
-            .try_parse::<u32>("ParentProcessID")
-            .ok()
-            .and_then(|ppid| {
-                let cache = cb_parents.lock().ok()?;
-                cache.get(&ppid).map(|img| basename(img).to_string())
-            });
+        // 字段名在 legacy 内核事件里是 SessionId / UserSID；同时试大小写变体，
+        // 避免不同 Windows 版本的 schema 拼写差异导致整列静默为空。
+        let session_id = parser
+            .try_parse::<u32>("SessionId")
+            .or_else(|_| parser.try_parse::<u32>("SessionID"))
+            .ok();
+        let user_sid_field = parser
+            .try_parse::<String>("UserSID")
+            .or_else(|_| parser.try_parse::<String>("UserSid"))
+            .ok();
+        let parent_pid = parser.try_parse::<u32>("ParentId").ok();
+        let parent_image = parent_pid.and_then(|ppid| {
+            let cache = cb_parents.lock().ok()?;
+            cache.get(&ppid).cloned()
+        });
+        let parent = parent_image.as_deref().map(|img| basename(img).to_string());
         let binary = strip_exe(&image_name).to_string();
-        if let Err(e) =
-            etw::append_etw_event(&cb_log, &binary, parent.as_deref(), command_line.as_deref())
-        {
-            diag(&format!("append failed: {e:#}"));
+        if !should_log_binary(&binary) {
+            cb_stats.filtered.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // 事件 schema 没有 UserSID 时，按 PID 查令牌补齐；只对将落盘的构建做，
+        // 避免为系统噪声进程反复 OpenProcess。
+        let user_sid = user_sid_field.or_else(|| process_user_sid(pid));
+        let append_result = cb_sink
+            .lock()
+            .map_err(|_| anyhow!("event writer lock poisoned"))
+            .and_then(|mut sink| {
+                sink.append_now_v2(
+                    &binary,
+                    parent.as_deref(),
+                    command_line.as_deref(),
+                    Some(pid),
+                    parent_pid,
+                    Some(&image_name),
+                    parent_image.as_deref(),
+                    session_id,
+                    user_sid.as_deref(),
+                )
+            });
+        match append_result {
+            Ok(()) => {
+                cb_stats.written.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut pids) = cb_pids.lock() {
+                    pids.insert(pid, chrono::Utc::now());
+                }
+            }
+            Err(e) => diag(&format!("append failed: {e:#}")),
         }
     };
 
-    let provider = Provider::by_guid(KERNEL_PROCESS_GUID)
-        .any(KEYWORD_PROCESS_OR_RUNDOWN)
+    // 采集通道：legacy 内核 Process provider（系统日志器 / KernelTrace）。
+    // 为什么不再用 manifest provider（Microsoft-Windows-Kernel-Process + UserTrace）：
+    // Win11 26H2 build 26300 实测 EnableTraceEx2 成功、logman 显示会话与 provider 都在、
+    // “缓冲区已写入”持续增长，但进程内 process_from_handle 一个事件都收不到
+    // （probe 实测 trace_events_handled=0）；同一台机器换系统日志器后 8 秒收到 682 条。
+    // 代价：系统日志器全机唯一，WPR 之类同时在跑会冲突；start 失败时状态会明确报错。
+    let provider = Provider::kernel(&kernel_providers::PROCESS_PROVIDER)
         .add_callback(callback)
         .build();
-    // start() 返回 (UserTrace, PROCESSTRACE_HANDLE=u64)；TraceHandle 别名在 crate 外不可见，
-    // 且 TraceError 未实现 std::error::Error，不能用 anyhow::Context，须 map_err。
-    let (trace, handle) = UserTrace::new()
+    let (trace, handle) = KernelTrace::new()
         .named(TRACE_NAME.to_string())
         .enable(provider)
         .start()
         .map_err(|e| {
-            anyhow!("failed to start ETW session (another session with the same name?): {e:?}")
+            anyhow!("failed to start ETW kernel session (another system logger active?): {e:?}")
         })?;
 
     // 事件消费是阻塞调用，放后台线程。Ctrl+C 和事件线程本身都能触发停机：
@@ -445,7 +782,7 @@ fn run_capture() -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let done = Arc::clone(&running);
     std::thread::spawn(move || {
-        if let Err(e) = UserTrace::process_from_handle(handle) {
+        if let Err(e) = KernelTrace::process_from_handle(handle) {
             diag(&format!("event processing ended: {e:?}"));
         }
         done.store(false, Ordering::Release);
@@ -459,19 +796,157 @@ fn run_capture() -> Result<()> {
     // 只写解释器类进程（node/python）——它们的镜像名归因不了包，命令行才能；
     // 其余 exe 由 Kernel-Process 事件按镜像名归因，重复写会双计。
     let poll_log = Arc::clone(&log);
+    let poll_sink = Arc::clone(&sink);
     let poll_running = Arc::clone(&running);
-    std::thread::spawn(move || poll_4688_loop(&poll_log, &poll_running));
+    let poll_pids = Arc::clone(&etw_pids);
+    std::thread::spawn(move || poll_4688_loop(&poll_log, &poll_sink, &poll_running, &poll_pids));
+
+    // 心跳：守护形态下「会话在跑但日志不增长」是最难查的故障。心跳同时记录
+    // ferrisetw 自己的 events_handled 与我们的回调计数——前者涨而后者不动，
+    // 就是「事件到了但 provider GUID 不匹配」（回调按 GUID 严格相等分发）。
+    // 有变化时每 60s 一行，完全静止时每 5 分钟一行，避免空转刷满诊断日志。
+    let mut last_handled = trace.events_handled();
+    let mut last_events = stats.events.load(Ordering::Relaxed);
+    let mut last_beat = std::time::Instant::now();
+    let mut last_parent_check = std::time::Instant::now();
+    let mut last_flush = std::time::Instant::now();
+    let mut idle_ticks = 0u32;
 
     while running.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(200));
+        // 批量写入的可见性边界：审计进程随时可能读日志，最多 1 秒延迟；
+        // 同时把低频事件及时落盘，避免“采集在跑但审计看不到最新事件”。
+        if last_flush.elapsed() >= Duration::from_secs(1) {
+            last_flush = std::time::Instant::now();
+            if let Ok(mut sink) = sink.lock() {
+                if let Err(e) = sink.flush() {
+                    diag(&format!("flush failed: {e:#}"));
+                }
+            }
+        }
+        // GUI 退出/Ctrl+C 之外的两种停机路径：无管理员权限的 GUI 写 stop 文件，
+        // 或 GUI 进程已消失（parent-pid 看门狗）。检查频率 200ms/2s，退出足够快。
+        if opts.stop_file.as_ref().is_some_and(|p| p.exists()) {
+            diag("stop file detected — shutting down");
+            running.store(false, Ordering::Release);
+            break;
+        }
+        if last_parent_check.elapsed() >= Duration::from_secs(2) {
+            last_parent_check = std::time::Instant::now();
+            if let Some(ppid) = opts.parent_pid {
+                if !is_pid_alive(ppid) {
+                    diag(&format!("parent process {ppid} exited — shutting down"));
+                    running.store(false, Ordering::Release);
+                    break;
+                }
+            }
+        }
+        if last_beat.elapsed() < Duration::from_secs(60) {
+            continue;
+        }
+        last_beat = std::time::Instant::now();
+        let handled = trace.events_handled();
+        let events = stats.events.load(Ordering::Relaxed);
+        let changed = handled != last_handled || events != last_events;
+        last_handled = handled;
+        last_events = events;
+        if !changed {
+            idle_ticks += 1;
+            if idle_ticks < 5 {
+                continue;
+            }
+        }
+        idle_ticks = 0;
+        diag(&format!(
+            "heartbeat: trace_events_handled={} callback_events={} written={} filtered={} schema_err={} not_start={} no_image={}",
+            handled,
+            events,
+            stats.written.load(Ordering::Relaxed),
+            stats.filtered.load(Ordering::Relaxed),
+            stats.schema_err.load(Ordering::Relaxed),
+            stats.not_start.load(Ordering::Relaxed),
+            stats.no_image.load(Ordering::Relaxed)
+        ));
+        if handled > 0 && events == 0 {
+            diag(
+                "warning: ETW delivered events but no callback matched — provider GUID mismatch \
+                 (kernel provider events are rewritten to SystemTraceProvider in user sessions)",
+            );
+        }
     }
     if let Err(e) = trace.stop() {
         // 会话可能已被外部停止（uninstall 路径），此时视为正常退出
         diag(&format!("session stop: {e:?} (stopped externally?)"));
     }
+    // 停机前必须 flush，否则最后 ≤1 秒的事件随 BufWriter drop 丢失。
+    if let Ok(mut sink) = sink.lock() {
+        if let Err(e) = sink.flush() {
+            diag(&format!("final flush failed: {e:#}"));
+        }
+    }
     println!("Session stopped. Captured events are kept in the log above.");
     log_diag("capture session stopped");
+    if let Some(pid_file) = pid_file_path() {
+        let _ = std::fs::remove_file(pid_file);
+    }
     Ok(())
+}
+
+/// `<数据目录>/etw/capture.pid`：GUI 通过它判断采集进程是否还活着。
+fn pid_file_path() -> Option<PathBuf> {
+    etw::default_log_path().map(|p| p.with_file_name("capture.pid"))
+}
+
+/// 进程存在性检查（OpenProcess + STILL_ACTIVE；不依赖 tasklist 的本地化输出）。
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        let _ = CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE as u32
+    }
+}
+
+#[cfg(not(windows))]
+fn is_pid_alive(_pid: u32) -> bool {
+    false
+}
+
+/// 默认开启 atime：Windows 的 LastAccess 更新默认关闭，工具把它当作弱兜底
+/// 信号；GUI 以管理员身份拉起采集端时顺手打开（值 0 = 用户托管、启用）。
+fn enable_atime() {
+    if !etw::is_elevated() {
+        diag("atime: skipped (not elevated)");
+        return;
+    }
+    let current = run_hidden("fsutil", &["behavior", "query", "disablelastaccess"]);
+    if let Ok(out) = &current {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.contains("= 0") {
+            diag("atime: already enabled (DisableLastAccess=0)");
+            return;
+        }
+    }
+    match run_hidden("fsutil", &["behavior", "set", "disablelastaccess", "0"]) {
+        Ok(out) if out.status.success() => {
+            diag("atime: enabled (DisableLastAccess=0)");
+        }
+        Ok(out) => diag(&format!(
+            "atime: enable failed (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) => diag(&format!("atime: enable failed: {e}")),
+    }
 }
 
 /// 启用 4688 命令行审计（幂等，需管理员）：
@@ -490,12 +965,14 @@ fn enable_4688_cmdline() {
     let rk = write_cmdline_flags();
     match (ap, rk) {
         (Ok(_), Ok(true)) => {
-            println!("4688 audit: Process Creation enabled with command lines.");
+            log_diag("4688 audit: Process Creation enabled with command lines");
         }
-        _ => eprintln!(
-            "[etw-capture] 4688 cmdline audit not fully enabled (group policy may override); \
-             command-line attribution stays unavailable"
-        ),
+        _ => {
+            log_diag(
+                "4688 audit: not fully enabled (group policy may override); \
+                 command-line attribution stays unavailable",
+            );
+        }
     }
 }
 
@@ -562,6 +1039,12 @@ struct Sec4688 {
     exe: String,
     parent: Option<String>,
     cmd: Option<String>,
+    /// 新进程 PID（十六进制文本 `0x…`）；用于与内核通道去重。
+    pid: Option<u32>,
+    /// 创建者 PID（4688 的 `ProcessId`）；补 `ppid`。
+    ppid: Option<u32>,
+    /// 发起创建的用户 SID（4688 的 `SubjectUserSid`）。
+    user_sid: Option<String>,
 }
 
 /// 事件 SystemTime（rfc3339，含 7 位小数秒）→ Utc；解析失败回退当前时间
@@ -573,10 +1056,34 @@ fn parse_4688_ts(ts: &str) -> chrono::DateTime<chrono::Utc> {
         .unwrap_or_else(|_| chrono::Utc::now())
 }
 
+/// 同一 PID 已由内核通道落盘、且两通道时间相差 ≤120s：4688 视为重复。
+/// 4688 的 SystemTime 是事件时间，内核通道用落盘时间，两者通常差 <1s。
+fn etw_logged_same_process(
+    pids: &Mutex<HashMap<u32, chrono::DateTime<chrono::Utc>>>,
+    pid: Option<u32>,
+    ts: &chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Some(pid) = pid else {
+        return false;
+    };
+    let Ok(map) = pids.lock() else {
+        return false;
+    };
+    map.get(&pid)
+        .map(|seen| (*ts - *seen).num_seconds().abs() <= 120)
+        .unwrap_or(false)
+}
+
 /// 4688 轮询主循环：EventRecordID 断点续传（状态存 `<log>.4688.state`），
-/// 每 5 秒拉一次增量，只写解释器类进程事件。查询/解析失败静默重试（下一轮）。
-/// 命令行注册表标志每 FLAG_REASSERT_SECS 核对一次，被环境回写删除则重写。
-fn poll_4688_loop(log: &Path, running: &AtomicBool) {
+/// 每 `POLL_4688_SECS` 秒拉一次增量，只写解释器类进程事件。查询/解析失败
+/// 静默重试（下一轮）。命令行注册表标志每 FLAG_REASSERT_SECS 核对一次，
+/// 被环境回写删除则重写。
+fn poll_4688_loop(
+    log: &Path,
+    sink: &Arc<Mutex<etw::EtwAppender>>,
+    running: &AtomicBool,
+    etw_pids: &Mutex<HashMap<u32, chrono::DateTime<chrono::Utc>>>,
+) {
     let state_path = log.with_extension("jsonl.4688.state");
     let mut last_record: u64 = std::fs::read_to_string(&state_path)
         .ok()
@@ -589,6 +1096,10 @@ fn poll_4688_loop(log: &Path, running: &AtomicBool) {
             last_flag_check = std::time::Instant::now();
             reassert_cmdline_flags_if_missing();
         }
+        // 去重表只保留 15 分钟内的 PID：PID 会复用，旧条目会误杀后续真实事件
+        if let Ok(mut pids) = etw_pids.lock() {
+            pids.retain(|_, ts| (chrono::Utc::now() - *ts).num_minutes() < 15);
+        }
         if let Ok(xml) = query_4688_xml() {
             let mut max_seen = last_record;
             for ev in parse_4688_xml(&xml) {
@@ -597,14 +1108,36 @@ fn poll_4688_loop(log: &Path, running: &AtomicBool) {
                 }
                 max_seen = max_seen.max(ev.record_id);
                 if is_interpreter_image(&ev.exe) {
+                    let event_ts = parse_4688_ts(&ev.ts);
+                    if etw_logged_same_process(etw_pids, ev.pid, &event_ts) {
+                        continue; // 内核通道已记录同一进程（含命令行），不重复写
+                    }
                     let binary = strip_exe(&ev.exe).to_string();
-                    if let Err(e) = etw::append_etw_event_at(
-                        log,
-                        &binary,
-                        ev.parent.as_deref(),
-                        ev.cmd.as_deref(),
-                        parse_4688_ts(&ev.ts),
-                    ) {
+                    // 4688 自带 SubjectUserSid；会话号按 PID 查，进程已退出则留空。
+                    // 事件里的 SID 优先，避免为每个解释器进程再开一次令牌。
+                    let session_id = ev.pid.and_then(process_session_id);
+                    let user_sid = ev
+                        .user_sid
+                        .clone()
+                        .or_else(|| ev.pid.and_then(process_user_sid));
+                    let result = sink
+                        .lock()
+                        .map_err(|_| anyhow!("event writer lock poisoned"))
+                        .and_then(|mut sink| {
+                            sink.append_at_v2(
+                                &binary,
+                                ev.parent.as_deref(),
+                                ev.cmd.as_deref(),
+                                event_ts,
+                                ev.pid,
+                                ev.ppid,
+                                Some(&ev.exe),
+                                None,
+                                session_id,
+                                user_sid.as_deref(),
+                            )
+                        });
+                    if let Err(e) = result {
                         diag(&format!("4688 append failed: {e:#}"));
                     }
                 }
@@ -612,6 +1145,13 @@ fn poll_4688_loop(log: &Path, running: &AtomicBool) {
             if max_seen > last_record {
                 last_record = max_seen;
                 let _ = std::fs::write(&state_path, last_record.to_string());
+            }
+            // 轮询批次结束立刻 flush：4688 事件来自 Security 日志，频率远低于
+            // 内核回调；不等主循环 1 秒冲洗，审计侧能更快看到命令行归因。
+            if let Ok(mut sink) = sink.lock() {
+                if let Err(e) = sink.flush() {
+                    diag(&format!("4688 flush failed: {e:#}"));
+                }
             }
         }
         // 可中断的 sleep：置停机标志后 ≤200ms 内退出
@@ -671,6 +1211,11 @@ fn decode_utf16_bom(bytes: &[u8]) -> String {
 }
 
 /// 解析 wevtutil 输出（一串 <Event>…</Event>，纯函数便于单测）。
+/// 4688 的 PID 字段是十六进制文本（可能带 `0x`），统一按 16 进制解析。
+fn parse_hex_pid(s: &str) -> Option<u32> {
+    u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok()
+}
+
 /// 只提取归因所需字段；缺 NewProcessName / EventRecordID 的事件跳过。
 fn parse_4688_xml(xml: &str) -> Vec<Sec4688> {
     let mut out = Vec::new();
@@ -691,6 +1236,12 @@ fn parse_4688_xml(xml: &str) -> Vec<Sec4688> {
             exe,
             parent: xml_data(body, "ParentProcessName"),
             cmd: xml_data(body, "CommandLine").filter(|s| !s.is_empty()),
+            // 4688 真实字段名是 NewProcessId（小写 d）；旧写法兼容大小写变体
+            pid: xml_data(body, "NewProcessId")
+                .or_else(|| xml_data(body, "NewProcessID"))
+                .and_then(|s| parse_hex_pid(&s)),
+            ppid: xml_data(body, "ProcessId").and_then(|s| parse_hex_pid(&s)),
+            user_sid: xml_data(body, "SubjectUserSid").filter(|s| !s.is_empty()),
         });
     }
     out
@@ -856,12 +1407,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_path_normalization_strips_nt_prefixes() {
+        assert_eq!(
+            normalize_image_path(r"\??\C:\Tools\uv.exe"),
+            r"C:\Tools\uv.exe"
+        );
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        assert_eq!(
+            normalize_image_path(r"\SystemRoot\System32\cmd.exe"),
+            format!(r"{}\System32\cmd.exe", root.trim_end_matches('\\'))
+        );
+        assert_eq!(normalize_image_path(r"C:\Tools\a.exe"), r"C:\Tools\a.exe");
+    }
+
+    #[test]
+    fn current_process_user_sid_is_readable() {
+        let sid = process_user_sid(std::process::id()).expect("own process token must be readable");
+        assert!(sid.starts_with("S-1-"), "unexpected SID: {sid}");
+    }
+
+    #[test]
+    fn current_process_session_id_is_readable() {
+        let session = process_session_id(std::process::id()).expect("own process session");
+        assert!(session < 1000, "unexpected session: {session}");
+    }
+
+    #[test]
+    fn etw_pid_dedup_only_matches_same_pid_within_window() {
+        let now = chrono::Utc::now();
+        let mut seen = HashMap::new();
+        seen.insert(42u32, now);
+        let pids = Mutex::new(seen);
+        assert!(etw_logged_same_process(&pids, Some(42), &now));
+        assert!(!etw_logged_same_process(&pids, Some(43), &now));
+        assert!(!etw_logged_same_process(&pids, None, &now));
+        // 超过 120s 时间窗：PID 复用，4688 应照常落盘
+        let later = now + chrono::Duration::minutes(5);
+        assert!(!etw_logged_same_process(&pids, Some(42), &later));
+    }
+
+    #[test]
     fn parse_4688_xml_extracts_fields_and_skips_empty_cmd() {
         let xml = "<Event xmlns='x'><System><EventRecordID>731443</EventRecordID>\
 <TimeCreated SystemTime='2026-11-18T01:56:08.6970590Z'/></System><EventData>\
 <Data Name='NewProcessName'>C:\\Program Files\\nodejs\\node.exe</Data>\
 <Data Name='CommandLine'>node C:\\npm\\node_modules\\firecrawl-cli\\bin\\x.js --</Data>\
 <Data Name='ParentProcessName'>C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Data>\
+<Data Name='NewProcessId'>0x1a2b</Data>\
+<Data Name='ProcessId'>0x00f0</Data>\
+<Data Name='SubjectUserSid'>S-1-5-21-1</Data>\
 </EventData></Event><Event xmlns='x'><System><EventRecordID>731444</EventRecordID>\
 <TimeCreated SystemTime='2026-11-18T01:56:09Z'/></System><EventData>\
 <Data Name='NewProcessName'>C:\\Windows\\System32\\lsass.exe</Data>\
@@ -870,6 +1464,9 @@ mod tests {
         assert_eq!(evs.len(), 2);
         assert_eq!(evs[0].record_id, 731443);
         assert_eq!(evs[0].exe, r"C:\Program Files\nodejs\node.exe");
+        assert_eq!(evs[0].pid, Some(0x1a2b));
+        assert_eq!(evs[0].ppid, Some(0x00f0));
+        assert_eq!(evs[0].user_sid.as_deref(), Some("S-1-5-21-1"));
         assert_eq!(
             evs[0].cmd.as_deref(),
             Some(r"node C:\npm\node_modules\firecrawl-cli\bin\x.js --")
@@ -880,6 +1477,19 @@ mod tests {
             .is_some_and(|p| p.ends_with("powershell.exe")));
         // 空命令行归一成 None（真实机器 CommandLine 常为空串）
         assert_eq!(evs[1].cmd, None);
+    }
+
+    #[test]
+    fn noise_filter_is_case_insensitive_and_keeps_package_binaries() {
+        assert!(!should_log_binary("conhost"));
+        assert!(!should_log_binary("CONHOST.EXE"));
+        assert!(!should_log_binary("wevtutil"));
+        assert!(!should_log_binary("QQPYTask"));
+        // 真实全局工具/解释器不能被误滤
+        assert!(should_log_binary("cargo-binstall"));
+        assert!(should_log_binary("python"));
+        assert!(should_log_binary("node"));
+        assert!(should_log_binary("rg"));
     }
 
     #[test]

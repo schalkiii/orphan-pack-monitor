@@ -17,8 +17,16 @@ chrono = "0.4"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Memory",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
 ] }
 
 [workspace]
+
+[profile.release]
+# Keep the embedded capture binary compact (it is included in the GUI via include_bytes!).
+strip = "symbols"

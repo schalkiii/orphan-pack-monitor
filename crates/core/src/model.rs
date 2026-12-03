@@ -90,6 +90,12 @@ pub struct Package {
     /// 该包是否是被别人依赖的库而非用户直接安装（如 brew leaves 的反向）。
     /// 依赖包永不进入清理候选。
     pub is_dependency: bool,
+    /// 直接依赖（pip Requires-Dist 归一化后的包名；npm/cargo 暂为空）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    /// 谁依赖它（反向边；清理影响分析用）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_by: Vec<String>,
 }
 
 impl Package {
@@ -104,6 +110,8 @@ impl Package {
             size_bytes: None,
             confidence: Confidence::None,
             is_dependency: false,
+            requires: Vec::new(),
+            required_by: Vec::new(),
         }
     }
 
@@ -174,6 +182,24 @@ pub struct UsageEvent {
     pub command_line: Option<String>,
     /// 父进程名（ETW 特有）。用于区分用户 shell 直接调用 vs 脚本/CI/agent 调用。
     pub parent: Option<String>,
+    /// 父进程完整镜像路径（ETW v2；旧日志没有，退回 `parent` 名字）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_image: Option<String>,
+    /// 新进程 PID（ETW v2；4688 也带）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// 父进程 PID（ETW v2）。PID 会复用，只作线索，不单独当身份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ppid: Option<u32>,
+    /// 新进程完整镜像路径（ETW v2；`\Device\...`/`\??\` 已归一化）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    /// Windows 会话 ID（ETW v2）。同一用户多会话（RDP/控制台）时用于区分。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<u32>,
+    /// 创建进程的用户 SID（ETW v2）。只存 SID，不存用户名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_sid: Option<String>,
     /// 该来源的重复次数（history 计数 / ETW 事件数）。
     pub count: u32,
 }
@@ -186,6 +212,12 @@ impl UsageEvent {
             source,
             command_line: None,
             parent: None,
+            parent_image: None,
+            pid: None,
+            ppid: None,
+            image_path: None,
+            session_id: None,
+            user_sid: None,
             count: 1,
         }
     }
@@ -299,6 +331,12 @@ pub struct VerdictResult {
     /// 是否处于新装观察期（安装时间在 since 窗口内）。观察期包不进入清理
     /// 候选：装了还没来得及用很正常，不足一个月的静默不能当作弃用证据。
     pub newly_installed: bool,
+    /// 「证据不可观测」：判定所需的那条信号在窗口内根本没有观测者。
+    /// 目前只用于 pip 库——库的主要使用方式是 import，而 import 只能由
+    /// .pth / NODE_OPTIONS 钩子记录。钩子没覆盖整个窗口时，「窗口内无执行」
+    /// 是**看不见**而不是**没发生**，这类包不得作为可删候选（也不进清理脚本）。
+    #[serde(default)]
+    pub usage_unverifiable: bool,
     /// 完整证据链。
     pub evidence: Vec<Evidence>,
 }

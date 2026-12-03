@@ -315,6 +315,47 @@ pub fn uninstall() -> Result<String> {
     Ok(out)
 }
 
+/// 彻底清除：先卸载 .pth / NODE_OPTIONS，再删钩子文件与 import 历史日志。
+/// 与 `uninstall` 的差别：uninstall 只断开挂载（保留历史证据）；purge 是
+/// 「回到没装过」的完整回滚，适合临时排查后不想留下任何文件。
+pub fn purge() -> Result<String> {
+    let mut out = uninstall()?;
+    let mut removed = 0usize;
+    let mut diagnostics = Vec::new();
+    if let Some(hook_dir) = imports::default_hook_dir() {
+        if hook_dir.exists() {
+            match std::fs::remove_dir_all(&hook_dir) {
+                Ok(()) => removed += 1,
+                Err(e) => diagnostics.push(format!(
+                    "[hooks] cannot remove hook dir {}: {e}",
+                    hook_dir.display()
+                )),
+            }
+        }
+    }
+    if let Some(log) = imports::default_import_log_path() {
+        for p in [log.clone(), imports::shadow_path(&log)] {
+            if p.exists() {
+                match std::fs::remove_file(&p) {
+                    Ok(()) => removed += 1,
+                    Err(e) => diagnostics.push(format!(
+                        "[hooks] cannot remove import log {}: {e}",
+                        p.display()
+                    )),
+                }
+            }
+        }
+    }
+    out.push_str(&format!(
+        "\nPurged {removed} hook artifact(s); import history removed."
+    ));
+    for d in diagnostics {
+        out.push('\n');
+        out.push_str(&d);
+    }
+    Ok(out)
+}
+
 /// 钩子安装状态（GUI 面板与 CLI status 共用；不打印，结构化返回）。
 pub fn status_info() -> HooksStatus {
     let interps = python_interpreters();
