@@ -3,6 +3,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(windows)]
 use orphan_audit_core::hooks;
 use orphan_audit_core::model::Manager;
 use orphan_audit_core::{actions, audit_with_paths, model::AuditConfig};
@@ -157,6 +158,7 @@ fn parse_since(s: &str) -> Result<u32> {
 
 /// `hooks status` 的文本渲染（数据来自 core `hooks::status_info`，与 GUI 面板
 /// 同一数据源）。日志状态三分支与审计警告同一语义（R14：缺失 ≠ 被隔离）。
+#[cfg(windows)]
 fn hooks_status() -> Result<()> {
     let st = hooks::status_info();
     let mut with_pth = 0usize;
@@ -244,12 +246,20 @@ fn main() -> Result<()> {
         .unwrap_or_else(orphan_audit_core::default_db_path);
 
     match cli.command.unwrap_or(Commands::Audit) {
-        Commands::Hooks { action } => match action {
-            HookAction::Install => println!("{}", hooks::install()?),
-            HookAction::Uninstall => println!("{}", hooks::uninstall()?),
-            HookAction::Purge => println!("{}", hooks::purge()?),
-            HookAction::Status => hooks_status()?,
-        },
+        Commands::Hooks { action } => {
+            #[cfg(windows)]
+            match action {
+                HookAction::Install => println!("{}", hooks::install()?),
+                HookAction::Uninstall => println!("{}", hooks::uninstall()?),
+                HookAction::Purge => println!("{}", hooks::purge()?),
+                HookAction::Status => hooks_status()?,
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = action;
+                anyhow::bail!("hooks are only supported on Windows");
+            }
+        }
         Commands::Audit => {
             let report = audit_with_paths(&config, &db)?;
             if cli.json_v2 {
