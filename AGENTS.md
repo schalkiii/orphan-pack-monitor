@@ -40,12 +40,13 @@ Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui
   `SubjectUserSid`，session 按 PID 查；进程已退出时 session 留空，不阻塞判定。
 
 ## 当前状态与下一步
-- **2026-12-03 文件拆分（部分完成）**：`crates/core/src/inventory.rs` 拆成
+- **2026-12-03 文件拆分（完成）**：`crates/core/src/inventory.rs` 拆成
   `inventory/{cargo,npm,pip,winget}.rs`；`etw-capture/src/main.rs` 拆出
   `diagnostics.rs`、`poll4688.rs`、`deep.rs`；`gui/src/main.rs` 拆出
-  `app_state.rs`（应用状态与行为）和 `render.rs`（根视图），主文件从 3,585 行
-  降到 2,862 行，面板/帮助文本仍在主文件。纯移动，不改判定逻辑；测试基线仍为
-  179（core 138 / CLI 3 / GUI 27 / etw 11）。
+  `app_state.rs`（应用状态与行为）、`render.rs`（根视图）、`panels.rs`（右栏
+  证据/对比/钩子面板），主文件从 3,585 行降到 1,981 行。纯移动，不改判定逻辑；
+  测试基线仍为 179（core 138 / CLI 3 / GUI 27 / etw 11），GUI clippy 与 release
+  构建在 Actions 实跑通过。
 - **179 测试全绿**（core 138 + cli 3 + gui 27 + etw-capture 11；2026-12-03 身份字段
   进入 JSON/why/GUI 后复核）、三 workspace clippy/fmt 清零（GUI 需 `fxc.exe`，本机已装）。
 - **2026-12-03 第四轮（身份进产品层）**：`VerdictResult` 增加可选 `identity`
