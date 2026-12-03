@@ -365,4 +365,45 @@ session 读取测试（etw-capture 10→11）。上一轮新增覆盖：
   布局，`Program Files (x86)\Windows Kits\10\bin` 外还需要补候选根。unix advisory
   仍失败，不阻塞合并，连续绿后再去掉 `continue-on-error`。
 
+## 十一、第四轮：身份进入 JSON v2、why 与 GUI（2026-12-03 傍晚）
+
+### 改动
+
+- `crates/core/src/model.rs`：新增 `UsageIdentity { sessions, user_sids }`，
+  `VerdictResult` 增加可选的 `identity`。两个列表都去重排序；`identity` 为
+  `None` 时序列化省略，旧快照没有该字段也能反序列化。
+- `crates/core/src/verdict.rs`：`evaluate` 在窗口判断之后、噪声过滤之后收集
+  身份。ETW 的扫描器/安装器事件、窗口外事件、没有 `session_id/user_sid` 的事件
+  都不进集合；import 事件同窗口规则。没有真实字段就留空，不按父进程或 PID 猜。
+- `crates/core/src/lib.rs`：`to_json_v2` 的 `results[*]` 自动带 `identity`；
+  新增 JSON v2 形状快照测试。测试固定 schema=2、identity、removal 完整对象、
+  coverage 通道状态与窗口时间、warnings。
+- `crates/cli/src/main.rs`：`why` 增加 `identity : sessions=[...] | users=[...]`；
+  没记到打印 `identity : not recorded`，不省略这一行，避免读者误以为工具没实现。
+- `gui/src/view.rs`：`Row` 携带 `Option<UsageIdentity>`；`build_rows` 直接克隆。
+- `gui/src/main.rs`：证据面板在安装路径/反向依赖之后、证据卡之前渲染
+  “使用身份”卡。只显示会话号和 SID，不反查用户名；`None` 不渲染空卡。
+- `README.md`：JSON v2 与 `why` 的说明补 identity。
+
+### 验证
+
+- core 138 + CLI 3 + GUI 27 + etw-capture 11 = **179 测试全过**；三 workspace
+  `fmt`、`clippy --all-targets -D warnings` 通过。
+- release 重建：CLI 4,598,784 字节、采集端 4,349,440 字节、GUI 32,189,440 字节；
+  新 GUI 于 16:26 启动，内嵌采集端 PID 124308 持续心跳。
+- 真实数据：`uv --version`、`ruff --version` 触发 ETW 后，
+  `why astral-sh.uv` 输出 `identity : sessions=[1]`；
+  `why ruff` 输出 `sessions=[1]` 和
+  `users=[S-1-5-21-2337042423-4220840457-2195088455-1002]`。
+- GUI 实机：选中 `astral-sh.uv`，证据面板显示“使用身份 / 会话：1”卡，
+  同时出现 ETW “执行 1 次”证据。对比图
+  `doc/gui-identity-compare-2026-12-03.png`。
+
+### 风险与边界
+
+- 身份只覆盖 `UsageEvent` 已有的字段。4688 短命解释器仍可能没有 `session_id`；
+  这时身份卡只显示 SID，或完全不出现，不拿父进程名补。
+- `identity` 是“窗口内真实使用事件带到的身份”，不是“这个包只被这些人用过”。
+  多用户机器上仅凭 ETW 采样不能证明其他用户没使用，判定仍受覆盖账本约束。
+- GUI 的身份卡只在选中包时出现，不增加主表列；这是有意的信息分层。
 

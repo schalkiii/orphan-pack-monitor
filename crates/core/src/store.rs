@@ -652,6 +652,7 @@ mod tests {
             in_shell_config: false,
             newly_installed: false,
             usage_unverifiable: false,
+            identity: None,
             evidence: vec![],
         };
         store
@@ -688,6 +689,7 @@ mod tests {
                 in_shell_config: false,
                 newly_installed: false,
                 usage_unverifiable: false,
+                identity: None,
                 evidence: vec![],
             }
         };
@@ -736,6 +738,7 @@ mod tests {
             in_shell_config: false,
             newly_installed: false,
             usage_unverifiable: false,
+            identity: None,
             evidence: vec![],
         };
         // 2026-06 active，2026-07/08/09 连续 unused
@@ -846,6 +849,7 @@ mod tests {
                 in_shell_config: false,
                 newly_installed: false,
                 usage_unverifiable: false,
+                identity: None,
                 evidence: vec![],
             }
         };

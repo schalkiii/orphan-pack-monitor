@@ -2311,6 +2311,38 @@ fn evidence_panel(row: Option<&Row>, this: Entity<AppState>) -> impl IntoElement
                             .child(format!("被依赖：{}{suffix}", names.join(", "))),
                     )
                 });
+            // 窗口内执行证据的身份：会话与用户 SID。没有就不渲染——
+            // history/atime 本来就不携带身份，空卡片会被误读成“采集失败”。
+            if let Some(identity) = &r.identity {
+                let mut card = div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(0x1c2731))
+                    .border_1()
+                    .border_color(rgb(0x304555))
+                    .text_xs()
+                    .text_color(rgb(0x9fc3d9))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("使用身份"));
+                if !identity.sessions.is_empty() {
+                    card = card.child(format!(
+                        "会话：{}",
+                        identity
+                            .sessions
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ));
+                }
+                if !identity.user_sids.is_empty() {
+                    card = card.child(
+                        div()
+                            .font_family("Consolas")
+                            .child(format!("用户 SID：{}", identity.user_sids.join("、"))),
+                    );
+                }
+                col = col.child(card);
+            }
             for e in &r.evidence {
                 col = col.child(evidence_card(e));
             }
@@ -3389,6 +3421,7 @@ mod tests {
             in_shell_config: false,
             newly_installed: false,
             usage_unverifiable: false,
+            identity: None,
             evidence: Vec::new(),
         }
     }

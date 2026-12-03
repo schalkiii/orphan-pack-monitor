@@ -6,7 +6,7 @@ Windows 孤儿包审计器：找出装了却长期不用的全局包（cargo/npm
 （CLI clean 生成脚本审阅后自跑，或 GUI 勾选 + 两步确认后执行），**绝无静默删除**。
 
 ## 怎么跑
-- 测试基线：`cargo test --workspace`（core 136 + cli 3）；GUI 另建 `cd gui && cargo test`（26）；采集端另建 `cd etw-capture && cargo test`（11）——**合计 176**；`fmt --check` 与 clippy（含 etw release）三个 workspace 清零
+- 测试基线：`cargo test --workspace`（core 138 + cli 3）；GUI 另建 `cd gui && cargo test`（27）；采集端另建 `cd etw-capture && cargo test`（11）——**合计 179**；`fmt --check` 与 clippy（含 etw release）三个 workspace 清零
 - 质量门禁：`cargo clippy --workspace --all-targets -- -D warnings`（gui/、etw-capture/ 目录内同样跑
   clippy）；CI（`.github/workflows/ci.yml`）与本地门禁逐字同构——**本地基线演进时必须同步 CI
   文件**（R8 加 etw release clippy 时漏同步，R11 审计发现 CI 防不住 R8 那类 bug）
@@ -40,8 +40,14 @@ Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui
   `SubjectUserSid`，session 按 PID 查；进程已退出时 session 留空，不阻塞判定。
 
 ## 当前状态与下一步
-- **176 测试全绿**（core 136 + cli 3 + gui 26 + etw-capture 11；2026-12-03 使用图改造与
-  4688 身份补齐后复核）、三 workspace clippy/fmt 清零（GUI 需 `fxc.exe`，本机已装）。
+- **179 测试全绿**（core 138 + cli 3 + gui 27 + etw-capture 11；2026-12-03 身份字段
+  进入 JSON/why/GUI 后复核）、三 workspace clippy/fmt 清零（GUI 需 `fxc.exe`，本机已装）。
+- **2026-12-03 第四轮（身份进产品层）**：`VerdictResult` 增加可选 `identity`
+  （`sessions` / `user_sids`，只收窗口内非噪声 ETW/import 事件）；JSON v2 的
+  `results[*].identity`、CLI `why` 的 `identity :` 行、GUI 证据面板“使用身份”卡
+  同源。新增 JSON v2 形状快照、身份收集边界、GUI 视图传递三个测试。详见
+  `doc/IMPLEMENTATION-2026-12-03-usage-graph.md` 第十一节，实机对比图
+  `doc/gui-identity-compare-2026-12-03.png`。
 - **2026-12-03 第三轮（4688 身份 + release CI）**：4688 解释器事件补 `pid/ppid/完整
   image/session_id/user_sid`，SID 取 `SubjectUserSid`、session 按 PID 查；PR CI 在
   etw-capture release 之后定位 Windows SDK 的 x64 `fxc.exe` 并真编 GUI release，
@@ -70,10 +76,11 @@ Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui
   release 三产物 strip。同一日志旧/新 CLI 交错中位数 7.25→5.55s，33 包 0 verdict
   差异；147 测试全绿；GUI 43.68→31.80MB、CLI 5.99→4.38MB、采集端 5.77→4.15MB。
   已部署新 GUI（capture 心跳 `filtered` 生效）；旧 ETW 日志/旧副本未清。
-- **当前运行态（2026-12-03 14:29）**：GUI 单文件 + 内嵌采集端，release 已重新打包并
-  从 `gui/target/release/orphan-audit-gui.exe` 启动（PID 54432）；采集端
-  `etw-capture.exe`（含 4688 身份补丁，4,349,440 字节，PID 75552）常驻，
-  `capture.log` 有新会话，`events.jsonl` 已出现 pid/ppid/image/parent_image 字段。
+- **当前运行态（2026-12-03 16:26）**：GUI 单文件 + 内嵌采集端，release 已重新打包并
+  从 `gui/target/release/orphan-audit-gui.exe` 启动（PID 3788，32,189,440 字节）；
+  采集端 `etw-capture.exe`（4,349,440 字节，PID 124308）常驻，`capture.log` 有
+  新会话与每分钟心跳。实机触发 `uv --version` / `ruff --version` 后，`why` 和
+  GUI 证据面板均显示身份（会话 1；ruff 另带用户 SID）。
   import hooks 已部署 6/6 Python 解释器 + 2/2 uv tool venv，Node `NODE_OPTIONS` 已挂；
   `fxc.exe` 已装到用户 PATH。旧的 4688 补丁前 GUI/采集端已停止，不再有双采集端。
 - v0.2.0（tag 9f8ec21）之后累计**二十六个批次**（已随 v0.3.0 提交发布）：

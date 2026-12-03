@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   可见集，不重跑审计。依赖/库标注、PATH 遮住标记保留。
 - **4688 身份补齐**：解释器事件现在带 `pid/ppid/image/session_id/user_sid`；
   SID 优先取 `SubjectUserSid`，session 按 PID 查，进程已退出时留空，不编造。
+- **身份进入产品层**：`VerdictResult` 新增可选 `identity`（会话号 + 用户 SID，
+  只收窗口内非噪声执行事件）；JSON v2 的 `results[*].identity`、CLI `why` 和
+  GUI 证据面板“使用身份”卡都消费同一字段。没记到就省略，不推断、不反查用户名。
+  新增 JSON v2 形状快照、身份收集边界与 GUI 视图传递测试，总数 176→179。
 - **GUI release 进 PR CI**：test 作业在 etw-capture release 后定位 Windows SDK 的
   x64 `fxc.exe` 并真编 GUI release；tag 发布作业同样补该步骤，避免 release-only
   问题漏到打 tag。README 写清 fxc 前置；`.gitignore` 加 `dist/`；根 `Cargo.toml`

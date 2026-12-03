@@ -968,6 +968,7 @@ mod tests {
             in_shell_config: false,
             newly_installed: false,
             usage_unverifiable: false,
+            identity: None,
             evidence: vec![],
         };
         // 历史：06 active，07/08 unused —— 截至 2026-09 连续 streak=2，不触发
@@ -1090,6 +1091,7 @@ mod tests {
                 in_shell_config: false,
                 newly_installed: false,
                 usage_unverifiable: unverifiable,
+                identity: None,
                 evidence: vec![],
             }
         };
@@ -1128,5 +1130,63 @@ mod tests {
         assert_eq!(report.results[0].verdict, model::Verdict::Active);
         drop(st); // 先释放 SQLite 连接；WAL 文件被占用时 Windows 无法删除目录
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn json_v2_snapshot_keeps_schema_identity_and_removal_shape() {
+        let start = Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let mut p = Package::new("dusty", Manager::Cargo);
+        p.binaries = vec!["dusty".into()];
+        let r = VerdictResult {
+            package: p,
+            verdict: Verdict::Unused,
+            interactive_hits: 0,
+            last_exec_days_ago: Some(2),
+            in_shell_config: false,
+            newly_installed: false,
+            usage_unverifiable: false,
+            identity: Some(model::UsageIdentity {
+                sessions: vec![1],
+                user_sids: vec!["S-1-5-21-1".into()],
+            }),
+            evidence: vec![model::Evidence::new(SignalSource::Etw, "executed 1x")],
+        };
+        let report = AuditReport {
+            results: vec![r],
+            config: AuditConfig::default(),
+            warnings: vec![],
+            history_sources: vec![],
+            history_total: 1000,
+            tracker: etw::TrackerStatus::default(),
+            degraded: false,
+            detected_envs: vec![],
+            orphan_shims: vec![],
+            coverage: coverage::CoverageLedger::offline(start, end, &[]),
+        };
+
+        let v = report.to_json_v2();
+        assert_eq!(v["schema"], 2);
+        assert_eq!(
+            v["results"][0]["identity"],
+            serde_json::json!({
+                "sessions": [1],
+                "user_sids": ["S-1-5-21-1"],
+            })
+        );
+        assert_eq!(
+            v["removal"],
+            serde_json::json!([{
+                "name": "dusty",
+                "manager": "cargo",
+                "verdict": "unused",
+                "candidate": true,
+                "reason": "unused and removable",
+            }])
+        );
+        assert_eq!(v["coverage"]["process"]["status"], "unobserved");
+        assert_eq!(v["coverage"]["window_start"], start.to_rfc3339());
+        assert_eq!(v["coverage"]["window_end"], end.to_rfc3339());
+        assert_eq!(v["warnings"], serde_json::json!([]));
     }
 }

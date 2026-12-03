@@ -498,6 +498,7 @@ mod tests {
             in_shell_config: false,
             newly_installed: false,
             usage_unverifiable: false,
+            identity: None,
             evidence: vec![],
         }
     }

@@ -8,10 +8,24 @@
 //! 3. 每行判定必须携带证据，让用户可以反驳判定，而不是盲目相信。
 
 use crate::model::{
-    basename, AuditConfig, Evidence, Package, SignalSource, UsageEvent, Verdict, VerdictResult,
+    basename, AuditConfig, Evidence, Package, SignalSource, UsageEvent, UsageIdentity, Verdict,
+    VerdictResult,
 };
 use crate::role::ProcessRole;
 use chrono::{DateTime, Utc};
+use std::collections::BTreeSet;
+
+/// 把一条真实使用事件携带的会话/用户记进集合。缺字段就跳过，不猜。
+fn remember_identity(ev: &UsageEvent, sessions: &mut BTreeSet<u32>, users: &mut BTreeSet<String>) {
+    if let Some(session) = ev.session_id {
+        sessions.insert(session);
+    }
+    if let Some(sid) = &ev.user_sid {
+        if !sid.is_empty() {
+            users.insert(sid.clone());
+        }
+    }
+}
 
 /// 自适应活动阈值：每 1000 条历史命令计 1 次，钳制到 [3, 50]。
 /// 新机器历史少，不能用和多年老机器一样的门槛。
@@ -49,6 +63,8 @@ pub fn evaluate(
     let mut import_hits: u32 = 0;
     let mut atime_hit = false;
     let mut indirect_parent: Option<String> = None;
+    let mut identity_sessions: BTreeSet<u32> = BTreeSet::new();
+    let mut identity_users: BTreeSet<String> = BTreeSet::new();
 
     for ev in events {
         let count = ev.count.max(1);
@@ -73,6 +89,7 @@ pub fn evaluate(
                 if role.is_noise() {
                     continue;
                 }
+                remember_identity(ev, &mut identity_sessions, &mut identity_users);
                 etw_hits += count;
                 // 执行证据取所有执行类事件的最新时间
                 if last_exec.is_none_or(|t| ev.timestamp > t) {
@@ -91,6 +108,7 @@ pub fn evaluate(
                 if !in_window(ev.timestamp) {
                     continue;
                 }
+                remember_identity(ev, &mut identity_sessions, &mut identity_users);
                 import_hits += count;
                 if last_exec.is_none_or(|t| ev.timestamp > t) {
                     last_exec = Some(ev.timestamp);
@@ -195,6 +213,15 @@ pub fn evaluate(
         now.signed_duration_since(t).num_days().max(0) <= config.since_days as i64
     });
 
+    let identity = if identity_sessions.is_empty() && identity_users.is_empty() {
+        None
+    } else {
+        Some(UsageIdentity {
+            sessions: identity_sessions.into_iter().collect(),
+            user_sids: identity_users.into_iter().collect(),
+        })
+    };
+
     VerdictResult {
         package: package.clone(),
         verdict,
@@ -205,6 +232,7 @@ pub fn evaluate(
         // 证据可观测性由编排层（lib.rs）按「钩子是否覆盖窗口」统一打标——
         // 单包判定只管信号，不知道全局观测者是否存在
         usage_unverifiable: false,
+        identity,
         evidence,
     }
 }
@@ -486,6 +514,41 @@ mod tests {
             now,
         );
         assert_eq!(r_old.verdict, Verdict::Unused);
+    }
+
+    #[test]
+    fn identity_collects_only_real_usage_events_inside_window() {
+        let now = fixed_now();
+        let mut etw = UsageEvent::new("dusty", now, SignalSource::Etw);
+        etw.parent = Some("pwsh.exe".into());
+        etw.session_id = Some(1);
+        etw.user_sid = Some("S-1-5-21-1".into());
+
+        let mut import = UsageEvent::new("dusty", now, SignalSource::Import);
+        import.session_id = Some(2);
+
+        // 扫描器访问不是使用，身份也不能算进去
+        let mut noise = UsageEvent::new("dusty", now, SignalSource::Etw);
+        noise.parent = Some("MsMpEng.exe".into());
+        noise.session_id = Some(3);
+
+        // 窗口外的旧事件不参与当前身份集合
+        let old = now - chrono::Duration::days(60);
+        let mut stale = UsageEvent::new("dusty", old, SignalSource::Etw);
+        stale.session_id = Some(9);
+
+        let r = evaluate(
+            &pkg("dusty-tool", "dusty"),
+            &[etw, import, noise, stale],
+            &[],
+            &AuditConfig::default(),
+            1000,
+            now,
+        );
+
+        let identity = r.identity.expect("real events carry identity");
+        assert_eq!(identity.sessions, vec![1, 2]);
+        assert_eq!(identity.user_sids, vec!["S-1-5-21-1"]);
     }
 
     #[test]

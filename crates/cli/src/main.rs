@@ -377,6 +377,18 @@ fn main() -> Result<()> {
                     "  coverage: process={} | import={}",
                     report.coverage.process.note, report.coverage.import.note
                 );
+                match &r.identity {
+                    Some(id) => println!(
+                        "  identity : sessions=[{}] | users=[{}]",
+                        id.sessions
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        id.user_sids.join(", ")
+                    ),
+                    None => println!("  identity : not recorded"),
+                }
                 println!(
                     "  requires: {} | required by: {}",
                     if r.package.requires.is_empty() {
@@ -536,6 +548,7 @@ mod tests {
             in_shell_config: false,
             newly_installed: false,
             usage_unverifiable: false,
+            identity: None,
             evidence: vec![],
         };
         let v: serde_json::Value = serde_json::to_value(vec![r]).unwrap();

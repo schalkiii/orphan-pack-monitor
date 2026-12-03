@@ -168,6 +168,21 @@ impl SignalSource {
     }
 }
 
+/// 一个包在审计窗口内被执行证据携带的身份集合。
+///
+/// 只收 ETW/import 事件里真实存在的 `session_id` / `user_sid`：短命进程
+/// 查不到会话时 `sessions` 为空，服务进程读不到令牌时 `users` 为空。
+/// 空集合表示“没记到”，不推断、不补齐。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageIdentity {
+    /// Windows 会话 ID，升序去重。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<u32>,
+    /// 用户 SID，字典序去重（不存用户名）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_sids: Vec<String>,
+}
+
 /// 一条使用事件。信号层把各种来源统一归一化为此结构。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageEvent {
@@ -337,6 +352,9 @@ pub struct VerdictResult {
     /// 是**看不见**而不是**没发生**，这类包不得作为可删候选（也不进清理脚本）。
     #[serde(default)]
     pub usage_unverifiable: bool,
+    /// 窗口内执行证据带到的会话/用户；没记到就是 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<UsageIdentity>,
     /// 完整证据链。
     pub evidence: Vec<Evidence>,
 }

@@ -41,7 +41,9 @@ spikes/         技术验证（GPUI Windows 编译 spike）
 4. `integration` — 没跑过，但被 shell 配置引用
 5. `unused` — 审计窗口内所有信号全静默，**唯一进入清理候选**
 
-每个判定附带 evidence，可在 GUI 证据面板逐条反驳。
+每个判定附带 evidence，可在 GUI 证据面板逐条反驳。ETW 事件带会话/用户 SID 时，
+结果还会带 `identity`（会话号 + SID 列表）；没记到就省略，不拿别的字段猜。
+`why` 会打印同一份身份摘要，GUI 证据面板在历史/执行证据上方显示“使用身份”卡。
 
 两条安全增强（不改变档位，只影响清理候选与证据链）：
 
@@ -172,11 +174,11 @@ cargo run -p orphan-audit -- audit           # 完整报告
 cargo run -p orphan-audit -- status          # 统计摘要
 cargo run -p orphan-audit -- clean           # 生成卸载脚本（只输出，不执行）
 cargo run -p orphan-audit -- --json audit    # JSON 输出（旧版：results 数组）
-cargo run -p orphan-audit -- --json-v2 audit # schema v2：results + coverage + removal
+cargo run -p orphan-audit -- --json-v2 audit # schema v2：results（含 identity）+ coverage + removal
 cargo run -p orphan-audit -- drift           # 列出可用快照
 cargo run -p orphan-audit -- coverage        # 四个观测通道覆盖区间
 cargo run -p orphan-audit -- deps numpy      # 包的依赖与被依赖
-cargo run -p orphan-audit -- why pymupdf     # 判定解释：证据 + 覆盖 + 依赖
+cargo run -p orphan-audit -- why pymupdf     # 判定解释：身份 + 证据 + 覆盖 + 依赖
 cargo run -p orphan-audit -- hooks install   # 部署 python/node import 钩子（重开终端生效）
 
 # GUI（判定分布条仪表盘 + 管理器标签行 + 检测环境行 + 包表格 + 证据面板 + 勾选卸载；

@@ -8,29 +8,29 @@
 - 结构：core 负责清单、信号、判定、存储；CLI 负责命令输出；GUI 是独立
   workspace，内嵌采集端；`etw-capture` 是另一个独立 workspace，负责 ETW 与
   4688 采集。依赖方向清楚，core 不依赖 GUI。
-- 质量水平：测试 176 个（core 136 / CLI 3 / GUI 26 / etw-capture 11），
+- 质量水平：测试 179 个（core 138 / CLI 3 / GUI 27 / etw-capture 11），
   三个 workspace 的 fmt/clippy 已清零；CI 在 Windows 上跑测试、clippy、
   etw-capture release 构建，并在 PR 阶段定位 fxc 后真编 GUI release。
   文档密度高，规划、实施记录、README、AGENTS 四套文档并存。
 - 最近改造：覆盖账本、import 精确归属、全量包与依赖图、进程角色、ETW v2
-  身份字段、4688 身份补齐、事件落库迁移、GUI 四档视图筛选、GUI release CI。
-  真实审计 369 个包，release 复跑 4.8 秒，可删候选 0；`usage_events` 5571 行，其中
-  289 行带 pid/image、197 行带 session_id、89 行带 user_sid（2026-12-03 14:33
-  新采集端下复跑）。
+  身份字段、4688 身份补齐、身份进入 JSON v2/`why`/GUI、事件落库迁移、GUI 四档
+  视图筛选、GUI release CI。真实审计 369 个包，release 复跑约 5 秒，可删候选 0；
+  `usage_events` 约 5 千行（采集端运行中持续增长）。
 
 ## 二、七维排查结论
 
 1. **文档一致性**：已修。README 构建章节补了 GUI 的 fxc 前置；
    `etw-capture/DESIGN.md` 补了 v2 身份字段和 4688 边界；AGENTS 测试基线已改为
-   176。`coverage.rs`、`role.rs` 仍只有代码注释和 AGENTS 摘要，没有独立设计说明。
+   179。`coverage.rs`、`role.rs` 仍只有代码注释和 AGENTS 摘要，没有独立设计说明。
 2. **文档缺漏**：构建/采集文档已补；`coverage.rs`、`role.rs` 的设计说明仍缺，
    对应问题 6 的剩余部分。
 3. **架构优化点**：core 与 GUI/采集端的依赖方向清楚，但三个大文件职责过载，
    测试和并行开发受限。对应问题 4。
 4. **代码写法**：4688 身份字段已补齐；根 Cargo.toml 的 `authors` 已删除；
    `process_user_sid` 的权限失败负路径仍只靠代码分支，没有测试。对应问题 1、8。
-5. **测试覆盖率**：176 个测试覆盖 core 判定、store、GUI 视图层和采集端解析；
-   缺口仍是 JSON v2 完整快照、GUI 事件循环、ETW 回调级集成。对应问题 5。
+5. **测试覆盖率**：179 个测试覆盖 core 判定、store、GUI 视图层和采集端解析；
+   JSON v2 完整快照、身份边界和 GUI 身份传递已补，缺口只剩 GUI 事件循环与
+   ETW 回调级集成。对应问题 5。
 6. **测试严谨性**：`compact_events` 多身份合并、旧库六列迁移、4688 的
    `SubjectUserSid`/`ProcessId` fixture 已有回归测试；`process_user_sid` 只测了
    本进程可读，没有测“权限不足返回 None”的负路径；ETW 字段名靠真实采样确认，
@@ -75,16 +75,21 @@
   第二次运行 `test` 作业成功（Actions run 47051905723）；unix advisory 仍按预期
   失败（`continue-on-error`）。
 
-### 问题 3（中）session/user 只落库，没有被判定、报告或 GUI 消费
+### 问题 3（中，已修复）session/user 只落库，没有被判定、报告或 GUI 消费
 
 - 位置：`crates/core/src/lib.rs` 的 `to_json_v2`；`crates/cli/src/main.rs` 的
   `why` 输出；`gui/src/view.rs` 的 `Row`/证据面板。
-- 问题描述：`UsageEvent` 和 `usage_events` 已有 `session_id/user_sid`，但审计
+- 原问题：`UsageEvent` 和 `usage_events` 已有 `session_id/user_sid`，但审计
   结论、JSON v2、`why` 和 GUI 都没有展示或使用这两个字段。当前只能直接查
   SQLite 才能看到身份。
 - 严重程度：中。
 - 影响范围：阶段 6 的“身份真正用起来”只完成了采集与存储；产品层仍回答不了
   “谁用的”。后续做按用户统计、多用户冲突提示时会缺接口。
+- 修复：`VerdictResult` 增加可选的 `identity`（`sessions` 升序去重、
+  `user_sids` 字典序去重），只从窗口内非噪声的 ETW/import 事件收集；没有就留
+  `None`，不推断。JSON v2 的 `results[*].identity`、CLI `why` 的 `identity :`
+  行、GUI 证据面板的“使用身份”卡都消费同一字段。真实数据 `astral-sh.uv`
+  显示会话 1，`ruff` 显示会话 1 + 用户 SID。
 
 ### 问题 4（中）三个大文件承担过多职责，测试和并行开发都受限
 
@@ -97,16 +102,20 @@
 - 影响范围：单文件改动容易冲突；纯逻辑难以脱离 UI/ETW 环境做单测；新接手的
   Agent 需要通读很长文件才能定位。
 
-### 问题 5（中）JSON v2 没有快照测试，schema 漂移不会被发现
+### 问题 5（中，已修复）JSON v2 没有快照测试，schema 漂移不会被发现
 
 - 位置：`crates/core/src/lib.rs` 的 `to_json_v2` 与
   `json_v2_candidate_requires_unused_observable_and_removable`；
   `crates/cli/src/main.rs` 的 `--json-v2` 分支。
-- 问题描述：现有测试只验证“可删候选”的布尔条件，没有固定一份完整 JSON
+- 原问题：现有测试只验证“可删候选”的布尔条件，没有固定一份完整 JSON
   断言 `schema/results/coverage/removal/warnings` 的键和形状；CLI 也没有
   `--json-v2` 的输出测试。
 - 严重程度：中。
 - 影响范围：下游消费者依赖 schema 2 时，字段改名或缺失可能直到集成阶段才暴露。
+- 修复：新增 `json_v2_snapshot_keeps_schema_identity_and_removal_shape`，用固定
+  `AuditReport` 断言 schema=2、`results[0].identity`、`removal` 完整对象、
+  coverage 的通道状态/窗口时间、warnings。另加 `identity_collects_only_real_usage_events_inside_window`
+  和 GUI `row_carries_identity_for_evidence_panel`，覆盖身份收集边界与视图传递。
 
 ### 问题 6（中，构建部分已修复）构建与设计文档有缺口，读文档的人会得到过期信息
 
@@ -172,17 +181,17 @@
 - 验证方式：开一个 PR 触发 CI，确认 GUI release 步骤真实执行并产出 exe；
   在没有 fxc 的干净 Windows 环境复现一次失败提示。
 
-### 建议 3：让身份字段进入报告和 GUI
+### 建议 3：让身份字段进入报告和 GUI（已实施）
 
-- 具体做法：在 JSON v2 的每个 result 里增加可选的 `used_by`（SID 列表）和
-  `sessions`（会话 ID 列表），或在 evidence 里增加“用户/会话”行；CLI `why`
-  打印同样的摘要；GUI 证据面板增加“用户/会话”小字，不在主表堆列。注意只展示
-  SID 和会话号，不反查用户名。
-- 修改涉及的文件：`crates/core/src/lib.rs`（`to_json_v2`）、
-  `crates/cli/src/main.rs`（`why`）、`gui/src/view.rs`、`gui/src/main.rs`
-  （证据面板）。
-- 验证方式：构造两个不同 SID 的事件，断言 JSON 含两个 SID；`why` 输出含
-  “用户/会话”；GUI 证据面板实机截图确认。
+- 状态：已落地，见问题 3 的“修复”。
+- 具体做法：JSON v2 的每个 result 增加可选 `identity.sessions`（会话 ID 列表）
+  和 `identity.user_sids`（SID 列表）；CLI `why` 打印同样的摘要；GUI 证据面板
+  增加“使用身份”卡，不在主表堆列。只展示 SID 和会话号，不反查用户名。
+- 修改涉及的文件：`crates/core/src/model.rs`（`UsageIdentity`）、
+  `crates/core/src/verdict.rs`（窗口内收集）、`crates/cli/src/main.rs`（`why`）、
+  `gui/src/view.rs`、`gui/src/main.rs`（证据面板）。
+- 验证方式：固定事件断言只收窗口内、非噪声的身份；真实数据 `why astral-sh.uv`
+  显示 `sessions=[1]`，`why ruff` 显示会话 1 + 用户 SID；GUI 实机截图确认。
 
 ### 建议 4：拆大文件，先做无行为变化的提取
 
@@ -198,14 +207,16 @@
 - 验证方式：拆分前后 `cargo test` 数量与结果一致；`cargo clippy -D warnings`
   通过；真实审计结果 diff 为 0 个 verdict 变化。
 
-### 建议 5：补 JSON v2 快照测试
+### 建议 5：补 JSON v2 快照测试（已实施）
 
-- 具体做法：用固定输入构造 `AuditReport`，序列化 `to_json_v2`，把稳定字段
-  写成 `insta` 快照或 `serde_json::json!` 断言；覆盖 candidate=true/false、
-  unverifiable、dependency、library 四类；CLI 增加 `--json-v2` 的输出断言。
-- 修改涉及的文件：`crates/core/src/lib.rs`（测试模块）、
-  `crates/cli/src/main.rs`（测试模块）、`Cargo.toml`（如引入 insta）。
-- 验证方式：`cargo test` 通过；故意改一个 JSON 键名，快照测试必须失败。
+- 状态：已落地，见问题 5 的“修复”。
+- 具体做法：用固定输入构造 `AuditReport`，序列化 `to_json_v2`，用
+  `serde_json::json!` 断言 schema、identity、removal、coverage、warnings；
+  另加判定层身份边界测试与 GUI 视图传递测试。
+- 修改涉及的文件：`crates/core/src/lib.rs`、`crates/core/src/verdict.rs`、
+  `gui/src/view.rs`。
+- 验证方式：`cargo test` 通过；改 JSON 键名、identity 收集条件或 Row 字段映射
+  时对应测试会失败。
 
 ### 建议 6：补齐构建与设计文档（构建部分已实施）
 
@@ -243,9 +254,9 @@
 |---|---|---|---|---|
 | P0 | 1. 4688 session/user | 已修复 | 已完成 | `etw-capture/src/main.rs`、`crates/core/src/etw.rs` |
 | P0 | 2. GUI release CI | 已修复，Actions 实跑通过 | 已完成 | `.github/workflows/ci.yml`、`README.md` |
-| P1 | 3. 身份进入报告/GUI | 待做 | 需串行（与 5 都改 core/lib，先做 3） | `crates/core/src/lib.rs`、`crates/cli/src/main.rs`、`gui/src/view.rs`、`gui/src/main.rs` |
+| P1 | 3. 身份进入报告/GUI | 已修复 | 已完成 | `crates/core/src/model.rs`、`verdict.rs`、`crates/cli/src/main.rs`、`gui/src/view.rs`、`gui/src/main.rs` |
 | P1 | 4. 拆大文件 | 待做 | 需串行（与 1、3 有文件重叠，放最后） | `gui/src/main.rs`、`etw-capture/src/main.rs`、`crates/core/src/inventory.rs` 及新文件 |
-| P1 | 5. JSON v2 快照 | 待做 | 需串行（与 3 同改 core/lib） | `crates/core/src/lib.rs`、`crates/cli/src/main.rs`、`Cargo.toml` |
+| P1 | 5. JSON v2 快照 | 已修复 | 已完成（identity/removal/coverage 快照） | `crates/core/src/lib.rs`、`crates/core/src/verdict.rs`、`gui/src/view.rs` |
 | P2 | 6. 构建/设计文档 | 构建部分已修复；coverage/role 说明待补 | 可并行 | `README.md`、`etw-capture/DESIGN.md`、`AGENTS.md`、`crates/core/src/coverage.rs`、`role.rs` |
 | P2 | 7. 忽略 dist | 已修复 | 已完成 | `.gitignore` |
 | P2 | 8. 清 authors | 已修复 | 已完成 | `Cargo.toml` |
@@ -268,13 +279,14 @@
   新增本进程 session 读取测试（etw-capture 10→11）。
 - PR CI 与 tag 发布作业都定位 Windows SDK 的 x64 `fxc.exe` 并真编 GUI release；
   README 补 fxc 前置；`.gitignore` 加 `dist/`；根 `Cargo.toml` 删无用 `authors`。
-- 测试总数 175→176；三 workspace fmt/clippy 清零，release 三产物构建通过。
+- 测试总数 176→179；三 workspace fmt/clippy 清零，release 三产物构建通过。
 
 ## 七、审计结论
 
 项目已经具备可核对的使用证据链：覆盖账本、import 归属、依赖图、角色过滤、
-ETW v2 身份、4688 身份和落库迁移都在代码里闭环，176 个测试和三 workspace 门禁
+ETW v2 身份、4688 身份和落库迁移都在代码里闭环，179 个测试和三 workspace 门禁
 是可信的。两个 P0 已完成：4688 的身份字段不再缺，GUI release 也进了 PR CI。
-下一步最值得做的是让 session/user 进入 JSON v2、`why` 和 GUI 证据面板，补
-JSON v2 快照测试；否则“谁用的”仍然只存在于数据库和采集端日志里。CI 的 Windows
-作业已实跑通过，unix advisory 仍失败但按设计不阻塞合并。
+下一步最值得做的是拆三个大文件，并给 `coverage.rs` / `role.rs` 补独立设计说明。
+身份字段已进入 JSON v2、`why` 和 GUI 证据面板，JSON v2 也有完整形状断言；
+“谁用的”不再只存在于数据库和采集端日志里。CI 的 Windows 作业已实跑通过，
+unix advisory 仍失败但按设计不阻塞合并。

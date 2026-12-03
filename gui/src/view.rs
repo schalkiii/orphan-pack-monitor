@@ -3,7 +3,7 @@
 //! 界面文案中文化：core 产出的英文证据细节在此做展示层翻译（格式由 verdict.rs 固定）。
 
 use orphan_audit_core::model::{
-    Confidence, DetectedEnv, EnvKind, Manager, SignalSource, Verdict, VerdictResult,
+    Confidence, DetectedEnv, EnvKind, Manager, SignalSource, UsageIdentity, Verdict, VerdictResult,
 };
 
 /// 表格视图筛选：只决定哪些行显示，不改判定与可删资格。
@@ -117,6 +117,8 @@ pub struct Row {
     pub size_bytes: Option<u64>,
     /// 证据链（来源 + 细节文案，供证据面板做源色 badge 与悬停说明）。
     pub evidence: Vec<EvidenceLine>,
+    /// 窗口内执行证据的会话/用户（没记到就是 None）。
+    pub identity: Option<UsageIdentity>,
     /// 新装观察期标注（不是信号证据，单独渲染）。
     pub observation: bool,
     pub confidence: String,
@@ -682,6 +684,7 @@ pub fn build_rows(
                 .unwrap_or_else(|| "-".into()),
             size_bytes: r.package.size_bytes,
             evidence: r.evidence.iter().map(evidence_line).collect(),
+            identity: r.identity.clone(),
             observation: r.newly_installed,
             confidence: confidence_cn(r.package.confidence).to_string(),
             is_dependency: r.package.is_dependency,
@@ -747,6 +750,7 @@ mod tests {
             in_shell_config: false,
             newly_installed: false,
             usage_unverifiable: false,
+            identity: None,
             evidence: vec![],
         }
     }
@@ -757,6 +761,19 @@ mod tests {
             interactive_hits: hits,
             ..result(name, name, Verdict::Active, None)
         }
+    }
+
+    #[test]
+    fn row_carries_identity_for_evidence_panel() {
+        let mut r = result("dusty", "dusty", Verdict::Indirect, Some(2));
+        r.identity = Some(UsageIdentity {
+            sessions: vec![1],
+            user_sids: vec!["S-1-5-21-1".into()],
+        });
+        let rows = build_rows(&[r], None, None, SortKey::Name, SortDir::Asc, None);
+        let identity = rows[0].identity.as_ref().expect("identity must reach Row");
+        assert_eq!(identity.sessions, vec![1]);
+        assert_eq!(identity.user_sids, vec!["S-1-5-21-1"]);
     }
 
     #[test]
