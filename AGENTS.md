@@ -62,8 +62,11 @@ Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui
   `Cargo.toml` 无用 `authors` 删除。详见 `doc/IMPLEMENTATION-2026-12-03-usage-graph.md`
   第十节，审计状态见 `doc/AUDIT-REPORT-2026-12-03.md`。CI 首次实跑暴露
   GUI 单测早于采集端 release 构建，已调整顺序；2026-12-03 Actions run
-  47051905723 的 Windows `test` 作业通过（含 fxc 定位与 GUI release），
-  unix advisory 仍失败但 `continue-on-error` 不阻塞。
+  47051905723 的 Windows `test` 作业通过（含 fxc 定位与 GUI release）。
+  unix-check 曾因 CLI 无条件引用只在 Windows 挂载的 `hooks` 模块而失败；
+  2026-12-03 已把 import、状态渲染和子命令分支按 `cfg(windows)` 隔离，
+  Linux `cargo check --workspace --all-targets` 与 clippy 通过（run 47127421619），
+  仍保留 `continue-on-error` 观察。
 - **2026-12-03 使用图改造**（实现记录 `doc/IMPLEMENTATION-2026-12-03-usage-graph.md`，
   规划 `doc/PLAN-2026-12-03-usage-graph.md`）：覆盖账本 + `usage_unverifiable`；
   import 按 `origin`/解释器环境精确归属（ModuleIndex）；pip 全量发行包可见；
@@ -256,7 +259,8 @@ Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui
   release clippy+build、concurrency（同分支取消/tag 不取消）、tag（v*）
   release-artifacts job（三 exe 上传 artifact，不自动建 GitHub Release）、
   ubuntu advisory check（`continue-on-error`，Unix 分支从未验证过编译——本地
-  交叉实验卡在 libsqlite3-sys 的 C 工具链，代码层结论未知；连续绿后转正）。
+  交叉实验卡在 libsqlite3-sys 的 C 工具链，当时未验证；2026-12-03 修复
+  CLI 的 hooks cfg 漏挂后 check/clippy 已通过，连续绿后转正）。
   README 质量行刷新（97→122 带复核日期）+ CI 提及；AGENTS 后续清单去重
   （D6/孤儿 shim 已做未删）。**教训**：本地门禁演进必须同步路由到 CI 文件
   （已入「怎么跑」）；`cargo check | tail` 的退出码是 tail 的——取证命令勿
@@ -387,4 +391,4 @@ Rust 1.85+（实测 1.99.1）；rusqlite(bundled) 存储；clap 4；GUI 用 gpui
   再考虑去 spike 化（降噪 / 开销评估）、status 子命令快路径（现跑完整审计只为打印
   计数，改 store 报告模式是语义变化需拍板，R11 记录）、lib-only npm 包的清理候选
   保护（无 bin 字段的包按构造永远无信号，本机 0 实例待真实案例，R11 记录）、
-  unix advisory CI job 连续绿后去掉 continue-on-error 转正。
+  unix advisory CI job 已转绿（run 47127421619），连续绿后去掉 `continue-on-error` 转正。

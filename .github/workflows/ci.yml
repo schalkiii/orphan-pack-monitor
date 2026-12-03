@@ -78,10 +78,10 @@ jobs:
         working-directory: gui
         run: cargo build --release
 
-  # advisory：core/cli 的 Unix 分支（cfg(not(windows)) 回退路径）从未在任何
-  # 平台验证过编译——本地交叉实验卡在 libsqlite3-sys 的 C 交叉工具链，
-  # 代码层结论未知。只 check/clippy 不跑测试（多数测试断言 Windows 布局）。
-  # 不阻塞合并；转正条件：连续绿后去掉 continue-on-error
+  # advisory：core/cli 的 Unix 分支（cfg(not(windows)) 回退路径）。2026-12-03
+  # 修复 CLI 无条件引用 Windows-only hooks 的 cfg 漏挂后，check/clippy 已通过；
+  # 只 check/clippy 不跑测试（多数测试断言 Windows 布局）。连续绿后去掉
+  # continue-on-error 转正。
   unix-check:
     runs-on: ubuntu-latest
     continue-on-error: true

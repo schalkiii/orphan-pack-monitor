@@ -39,6 +39,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 规划与实现记录：`doc/PLAN-2026-12-03-usage-graph.md`、
   `doc/IMPLEMENTATION-2026-12-03-usage-graph.md`。
 
+### 修复（2026-12-03，Unix CI）
+- **Unix 下 CLI 无法编译**：`orphan_audit_core::hooks` 只在 Windows 挂载，CLI 却
+  无条件引用，GitHub Actions 的 `unix-check` 报 unresolved import。现在 import、
+  `hooks_status` 和子命令分支都按 `cfg(windows)` 隔离，非 Windows 执行 `hooks`
+  子命令会明确提示只支持 Windows；`cargo check --workspace --all-targets` 与
+  clippy 在 Linux 通过（run 47127421619）。
+
 ### 修复与优化（2026-11-24，准确性 / 性能 / 占用）
 - **ETW 坏时间戳不再伪装成刚执行**：`read_etw_log_since` 此前对缺失/非法 `ts`
   回退 `Utc::now()`，损坏行会被当成当前使用证据；现跳过并计入 `invalid_timestamp`，

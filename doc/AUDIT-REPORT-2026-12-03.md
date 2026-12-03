@@ -72,8 +72,9 @@
   再真编 `gui --release`；tag 的 `release-artifacts` 作业同样补 fxc 步骤；
   README 写清 Windows SDK / NuGet 提取方式。首次 Actions 实跑暴露 GUI 单测
   先于采集端构建而失败，已把 etw release 构建和 fxc 定位移到 GUI 步骤之前，
-  第二次运行 `test` 作业成功（Actions run 47051905723）；unix advisory 仍按预期
-  失败（`continue-on-error`）。
+  第二次运行 `test` 作业成功（Actions run 47051905723）；unix-check 后来暴露
+  CLI 无条件引用 Windows-only `hooks` 模块，已按 `cfg(windows)` 修复，Linux
+  check/clippy 通过（run 47127421619）。
 
 ### 问题 3（中，已修复）session/user 只落库，没有被判定、报告或 GUI 消费
 
@@ -307,4 +308,4 @@ ETW v2 身份、4688 身份和落库迁移都在代码里闭环，179 个测试�
 1,981 行，表格与帮助文本若继续增长可再按同样方式提取。
 身份字段已进入 JSON v2、`why` 和 GUI 证据面板，JSON v2 也有完整形状断言；
 “谁用的”不再只存在于数据库和采集端日志里。CI 的 Windows 作业已实跑通过，
-unix advisory 仍失败但按设计不阻塞合并。
+unix-check 也已转绿（仍保留 `continue-on-error` 观察，连续绿后转正）。
