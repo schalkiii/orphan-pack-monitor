@@ -1,3 +1,4 @@
+use super::panels::{drift_panel, evidence_column, hooks_panel};
 use super::*;
 
 impl Render for AppState {
