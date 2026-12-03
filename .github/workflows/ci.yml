@@ -32,15 +32,6 @@ jobs:
         run: cargo test --workspace
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Format check (gui)
-        working-directory: gui
-        run: cargo fmt --all -- --check
-      - name: Test (gui, pure view-layer tests only)
-        working-directory: gui
-        run: cargo test
-      - name: Clippy (gui)
-        working-directory: gui
-        run: cargo clippy --all-targets -- -D warnings
       - name: Format check (etw-capture)
         working-directory: etw-capture
         run: cargo fmt --all -- --check
@@ -56,6 +47,9 @@ jobs:
       - name: Clippy (etw-capture, release)
         working-directory: etw-capture
         run: cargo clippy --release -- -D warnings
+      # GUI 的 build.rs 会把采集端 release 二进制嵌进 exe，所以必须在任何
+      # GUI 编译（包括 test/clippy）之前产出它；否则 debug 单测也会因
+      # “ETW capture binary not found”直接失败（2026-12-03 CI 实跑暴露）。
       - name: Build (etw-capture, release)
         working-directory: etw-capture
         run: cargo build --release
@@ -71,6 +65,15 @@ jobs:
             Select-Object -First 1
           if (-not $fxc) { throw "fxc.exe not found; install Windows SDK" }
           Split-Path $fxc.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Format check (gui)
+        working-directory: gui
+        run: cargo fmt --all -- --check
+      - name: Test (gui, pure view-layer tests only)
+        working-directory: gui
+        run: cargo test
+      - name: Clippy (gui)
+        working-directory: gui
+        run: cargo clippy --all-targets -- -D warnings
       - name: Build (gui, release)
         working-directory: gui
         run: cargo build --release
