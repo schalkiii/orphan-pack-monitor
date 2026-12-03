@@ -212,7 +212,7 @@ fn remove_help() -> Vec<&'static str> {
 
 /// 底部卸载操作条：有勾选或刚执行完卸载时出现。两步确认防误删——
 /// 第一次点「移除所选」只进入确认态（按钮变红、点名数量），再点同一按钮才执行。
-fn removal_bar(
+pub(super) fn removal_bar(
     count: usize,
     size_note: SharedString,
     non_unused: usize,
@@ -323,7 +323,7 @@ fn removal_bar(
 /// 卸载残骸操作条（残骸存在时出现在警告横幅下方）：说明 + 两步确认删除。
 /// 「残骸」= 包已卸载但启动器文件（X / X.cmd / X.ps1）仍留在 PATH 目录，
 /// 敲命令会报错；删除命令与 clean 脚本的逐文件删除行同源。
-fn shims_bar(
+pub(super) fn shims_bar(
     shims: &[OrphanShim],
     confirm: bool,
     removing: bool,
